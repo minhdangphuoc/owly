@@ -43,3 +43,45 @@ Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itse
 
 - Fuzzing and robustness tools are never pointed at Apple devices we don't own. Current iOS and macOS `sharingd` hits a `fatalError` on an unknown HTTP path (HTTP-6), and has crashed on deeply nested XML plists and malformed HTTP framing. That takes down AirDrop, AirPlay, Handoff, Universal Clipboard and Continuity Camera on the target until `launchd` restarts it.
 - [conformance.md](conformance.md) lists the conformance tests, and [open-questions.md](open-questions.md) what still needs a capture.
+
+
+## MediaTek automatic presence
+
+The explicit radio.toml setting `presence = "auto"` chooses Fixed on an
+associated social channel (6, 44, or 149), Visit on other associated channels,
+and Standalone when disconnected. The default remains Fixed. Selection
+is made when the backend starts, not from the application's earlier Probe.
+The chosen mode is pinned to that session. Automatic Fixed ends on association
+loss or a channel change; Standalone uses the kernel lease's ownership checks.
+A subsequent session selects again. Auto never disconnects a router, changes
+regulatory settings or promises simultaneous channels. An unsupported connected
+channel fails instead of forcing standalone.
+
+The optional boolean `managed_monitor` in the acquired link dictionary reports
+that the backend owns firmware monitor lifetime. It is true for Standalone and
+omitted/false for Fixed; older dictionaries decode as false. A malformed value
+invalidates the link. Clients use the acquired value for that session instead
+of re-resolving configuration or association between acquire and monitor setup.
+This allows the Media Share add-on to enable/disable its legacy connected monitor
+only for Fixed, while owlyd owns the standalone monitor and lease together.
+
+## MediaTek capture cleanup
+
+The stock ICS character device's release operation only decrements its open
+count. Owly explicitly sends ICS_ON_OFF=0 before closing its receiver, including
+partial ioctl setup and asynchronous registration failures. The unsupported
+private SNIFFER command is omitted; the supported ICS ioctls enable the feed.
+The owned receiver is exclusive to this backend; do not run another ICS reader
+concurrently. Process termination that skips destructors still needs explicit
+recovery; this change does not establish that closing a descriptor resets firmware.
+
+## MediaTek initial admission retry
+
+Standalone startup shares one five-second busy-retry deadline across the configured
+channel order. EBUSY admission replies are retried on the current channel at up to
+100ms intervals; other errors fall through immediately as before. Initial admission
+still requires an idle, disconnected station. No scan cancellation, forced tuning
+or association changes are performed. Grant readiness keeps its existing separate
+three-second bound. The deadline limits added waiting, not kernel I/O duration.
+Persistent busy still fails cleanly; a foreign active standalone session is refused
+before enabling capture. Connected Fixed startup does not use this retry.

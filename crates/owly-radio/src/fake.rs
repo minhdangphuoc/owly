@@ -100,6 +100,9 @@ impl Fake {
                 name: String::new(),
                 devclass: 0,
                 rssi: None,
+                overlap_slots: None,
+                dominant_channel: None,
+                sync_master: false,
             })
             .collect()
     }
@@ -146,6 +149,7 @@ impl Fake {
             mac: MAC,
             addr: MAC.link_local(),
             announce: Some(Announce::SHARED),
+            managed_monitor: false,
             peers,
             state,
         })

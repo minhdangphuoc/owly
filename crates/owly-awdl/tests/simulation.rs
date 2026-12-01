@@ -140,3 +140,16 @@ fn neighbours_are_echoed_and_the_replies_kept_from_the_stack() {
         assert!(echoes >= 1, "node {i} got no echo request");
     }
 }
+
+#[test]
+fn visiting_radio_on_ch36_discovers_and_passes_ipv6_with_peer_on_ch44() {
+    let mut sim = Sim::new(
+        vec![
+            config(1, 36, Presence::Visit(Channel(44))),
+            config(2, 44, Presence::Fixed),
+        ],
+        50,
+        13,
+    );
+    converge_and_ping(&mut sim);
+}

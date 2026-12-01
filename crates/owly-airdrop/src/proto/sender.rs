@@ -73,6 +73,10 @@ pub struct Config {
     pub sender_id: String,
     pub bundle_id: String,
     pub ask_timeout: Duration,
+    /// Send the sum of the files' `FileSize` as the `/Upload` `TotalBytes` header
+    /// instead of `0` (UP-10 allows both). Off by default, which is what has been
+    /// tested against a Mac; it exists to A/B the receiver's progress display.
+    pub report_total_bytes: bool,
 }
 
 impl Config {
@@ -83,6 +87,7 @@ impl Config {
             sender_id: sender_id.into(),
             bundle_id: "com.apple.finder".into(),
             ask_timeout: ASK_TIMEOUT,
+            report_total_bytes: false,
         }
     }
 }
@@ -134,12 +139,23 @@ pub fn ask_request(config: &Config, transfer_id: &str, offer: &Offer) -> Vec<u8>
 
 /// The `/Upload` head for a body of `len` bytes (UP-1a, UP-9, UP-10).
 pub fn upload_head(transfer_id: &str, compressor: Compressor, len: u64) -> Vec<u8> {
+    upload_head_with_total(transfer_id, compressor, len, 0)
+}
+
+/// [`upload_head`] with `TotalBytes` set to `total_bytes` (0 leaves it as unknown).
+pub fn upload_head_with_total(
+    transfer_id: &str,
+    compressor: Compressor,
+    len: u64,
+    total_bytes: u64,
+) -> Vec<u8> {
     let len = len.to_string();
+    let total = total_bytes.to_string();
     head(
         Path::Upload,
         &[
             ("TransferID", transfer_id),
-            ("TotalBytes", "0"),
+            ("TotalBytes", &total),
             ("Content-Type", compressor.content_type()),
             ("Connection", "keep-alive"),
             ("Content-Length", &len),
@@ -189,6 +205,18 @@ pub fn uti(name: &str, is_directory: bool) -> &'static str {
         "key" => "com.apple.keynote.key",
         "pages" => "com.apple.iwork.pages.sffpages",
         "numbers" => "com.apple.iwork.numbers.sffnumbers",
+        "bmp" => "com.microsoft.bmp",
+        "svg" => "public.svg-image",
+        "dng" => "com.adobe.raw-image",
+        "avi" => "public.avi",
+        "mkv" => "org.matroska.mkv",
+        "3gp" => "public.3gpp",
+        "aac" => "public.aac-audio",
+        "flac" => "org.xiph.flac",
+        "gz" => "org.gnu.gnu-zip-archive",
+        "tar" => "public.tar-archive",
+        "xml" => "public.xml",
+        "epub" => "org.idpf.epub-container",
         _ => "public.data",
     }
 }
@@ -274,7 +302,9 @@ impl ResponseReader {
                     decoder.finish().map_err(ResponseError::Http)?;
                 }
             }
-            let (head, _) = self.head.take().unwrap();
+            let Some((head, _)) = self.head.take() else {
+                return Err(ResponseError::Http(http::Error::Malformed("missing response head")));
+            };
             return Ok(Some(Response {
                 status: head.status,
                 head,
@@ -322,6 +352,8 @@ pub struct Transfer {
     transfer_id: String,
     is_url: bool,
     upload: Option<(Compressor, u64)>,
+    /// What goes in `TotalBytes`: the uncompressed size of the offer, or 0.
+    total_bytes: u64,
     reader: ResponseReader,
     actions: VecDeque<Action>,
 }
@@ -336,6 +368,12 @@ impl Transfer {
         upload: Option<(Compressor, u64)>,
     ) -> Self {
         let is_url = matches!(offer, Offer::Urls(_));
+        let total_bytes = match offer {
+            Offer::Files(files) if config.report_total_bytes => {
+                files.iter().filter_map(|f| f.size).fold(0u64, u64::saturating_add)
+            }
+            _ => 0,
+        };
         let actions = VecDeque::from([
             Action::Transmit(ask_request(config, transfer_id, offer)),
             Action::SetTimer(Some(config.ask_timeout)),
@@ -345,6 +383,7 @@ impl Transfer {
             transfer_id: transfer_id.into(),
             is_url,
             upload,
+            total_bytes,
             reader: ResponseReader::new(),
             actions,
         }
@@ -412,6 +451,9 @@ impl Transfer {
     }
 
     fn response(&mut self, response: Response) {
+        #[cfg(feature = "tokio")]
+        tracing::info!(transfer_id = %self.transfer_id, phase = ?self.state,
+            http_status = response.status, "AirDrop receiver response");
         match self.state {
             State::Asking if response.status == 200 => {
                 self.actions.push_back(Action::SetTimer(None));
@@ -419,14 +461,16 @@ impl Transfer {
                 if self.is_url {
                     // ASK-4: a URL share is done once accepted.
                     self.finish(Outcome::Delivered);
-                } else {
-                    let (compressor, len) = self.upload.expect("a file share has an upload");
+                } else if let Some((compressor, len)) = self.upload {
                     self.state = State::Uploading;
-                    self.actions.push_back(Action::SendUpload(upload_head(
+                    self.actions.push_back(Action::SendUpload(upload_head_with_total(
                         &self.transfer_id,
                         compressor,
                         len,
+                        self.total_bytes,
                     )));
+                } else {
+                    self.finish(Outcome::Failed("missing upload".into()));
                 }
             }
             State::Asking => self.finish(Outcome::Declined),
@@ -472,6 +516,35 @@ mod tests {
 
     fn drain(t: &mut Transfer) -> Vec<Action> {
         std::iter::from_fn(|| t.poll()).collect()
+    }
+
+    // spec: UP-10
+    #[test]
+    fn total_bytes_is_zero_unless_asked_for_and_is_the_uncompressed_sum() {
+        let text = |head: Vec<u8>| String::from_utf8(head).unwrap();
+        assert!(text(upload_head("ID", Compressor::DvZip, 10)).contains("TotalBytes: 0\r\n"));
+        let mut config = Config::new("Test", "0123456789ab");
+        let offer = file_offer();
+        let sum: u64 = match &offer {
+            Offer::Files(files) => files.iter().filter_map(|f| f.size).sum(),
+            _ => unreachable!(),
+        };
+        assert!(sum > 0);
+        for (report, want) in [(false, 0), (true, sum)] {
+            config.report_total_bytes = report;
+            let mut transfer =
+                Transfer::new(&config, "ID", &offer, Some((Compressor::DvZip, 10)));
+            while transfer.poll().is_some() {}
+            transfer.receive(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            let head = loop {
+                match transfer.poll() {
+                    Some(Action::SendUpload(head)) => break text(head),
+                    Some(_) => {}
+                    None => panic!("no upload head"),
+                }
+            };
+            assert!(head.contains(&format!("TotalBytes: {want}\r\n")), "{head}");
+        }
     }
 
     // spec: HTTP-6

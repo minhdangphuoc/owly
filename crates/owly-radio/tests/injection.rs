@@ -464,6 +464,9 @@ impl Fx {
                 name: "iPhone".into(),
                 devclass: 2,
                 rssi: None,
+                overlap_slots: None,
+                dominant_channel: None,
+                sync_master: false,
             };
             peers.send_replace(vec![phone]);
             let (fail, failed) = watch::channel(None);

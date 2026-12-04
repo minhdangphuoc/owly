@@ -69,6 +69,9 @@ fn default_channels() -> Vec<u8> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
+    /// Dedicated fixed AWDL schedule, selected by the MediaTek backend only.
+    #[serde(skip_deserializing)]
+    Fixed,
     /// AWDL on the AP's channel, with Wi-Fi left connected.
     Shared,
     /// Wi-Fi down for the session, an ad-hoc cell or hidden AP in its place.
@@ -83,6 +86,7 @@ pub enum Mode {
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Mode::Fixed => "fixed",
             Mode::Shared => "shared",
             Mode::Exclusive => "exclusive",
             Mode::ActiveMonitor => "active-monitor",
@@ -154,10 +158,24 @@ impl Quirks {
         if let Some(q) = device.and_then(|d| self.devices.get(d)) {
             return (q, Source::Device);
         }
-        match self.drivers.get(driver) {
-            Some(q) if driver != FALLBACK => (q, Source::Driver),
-            _ => (&self.drivers[FALLBACK], Source::Fallback),
+        if let Some(q) = (driver != FALLBACK).then(|| self.drivers.get(driver)).flatten() {
+            return (q, Source::Driver);
         }
+        static DEFAULT: Quirk = Quirk {
+            status: Status::Untested,
+            mode: Mode::Exclusive,
+            reconnect_after_monitor: false,
+            mt76_pm_off: false,
+            channels: Vec::new(),
+            rx_ampdu: false,
+            tx_noack: None,
+            supports_tx_ldpc: false,
+            unicast_groups: false,
+            ibss_rejoin_secs: None,
+            issues: Vec::new(),
+            notes: String::new(),
+        };
+        (self.drivers.get(FALLBACK).unwrap_or(&DEFAULT), Source::Fallback)
     }
 }
 

@@ -89,21 +89,24 @@ pub struct LinkInfo {
     pub mac: String,
     pub address: String,
     pub announce: Option<Announce>,
+    pub managed_monitor: bool,
 }
 
 impl LinkInfo {
     pub fn to_dict(&self) -> HashMap<String, OwnedValue> {
         let mut d = HashMap::new();
         let mut put = |k: &str, v: Value<'_>| {
-            d.insert(
-                k.to_string(),
-                v.try_to_owned().expect("no file descriptors"),
-            );
+            if let Ok(owned) = v.try_to_owned() {
+                d.insert(k.to_string(), owned);
+            }
         };
         put("interface", Value::from(self.interface.as_str()));
         put("index", Value::from(self.index));
         put("mac", Value::from(self.mac.as_str()));
         put("address", Value::from(self.address.as_str()));
+        if self.managed_monitor {
+            put("managed_monitor", Value::from(true));
+        }
         if let Some(a) = self.announce {
             put(
                 "announce",
@@ -133,6 +136,10 @@ impl LinkInfo {
             mac: s("mac")?,
             address: s("address")?,
             announce,
+            managed_monitor: match d.get("managed_monitor") {
+                Some(value) => value.downcast_ref::<bool>().ok()?,
+                None => false,
+            },
         })
     }
 }
@@ -188,12 +195,20 @@ mod tests {
             mac: "aa:bb:cc:dd:ee:01".into(),
             address: "fe80::a8bb:ccff:fedd:ee01".into(),
             announce: Some(Announce::FIXED),
+            managed_monitor: false,
         };
         assert_eq!(LinkInfo::from_dict(&link.to_dict()), Some(link.clone()));
         let plain = LinkInfo {
             announce: None,
             ..link
         };
-        assert_eq!(LinkInfo::from_dict(&plain.to_dict()), Some(plain));
+        assert_eq!(LinkInfo::from_dict(&plain.to_dict()), Some(plain.clone()));
+        let managed = LinkInfo { managed_monitor: true, ..plain };
+        let mut dict = managed.to_dict();
+        assert_eq!(LinkInfo::from_dict(&dict), Some(managed));
+        dict.remove("managed_monitor");
+        assert!(!LinkInfo::from_dict(&dict).unwrap().managed_monitor);
+        dict.insert("managed_monitor".into(), Value::from("invalid").try_to_owned().unwrap());
+        assert!(LinkInfo::from_dict(&dict).is_none());
     }
 }

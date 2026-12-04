@@ -12,7 +12,10 @@ pub const AIRTIME_US: u64 = 200;
 pub struct SimNode {
     pub node: Node,
     pub timer: Time,
+    pub home: Channel,
     pub channel: Channel,
+    pub visit_arrive: Option<(Time, Channel, u16)>,
+    pub visit_return: Option<Time>,
     pub delivered: Vec<(Time, Ipv6Packet)>,
     pub up: Vec<(Time, PeerInfo)>,
     pub down: Vec<(Time, MacAddr)>,
@@ -55,7 +58,10 @@ impl Sim {
             sim.nodes.push(SimNode {
                 node,
                 timer: start,
+                home: channel,
                 channel,
+                visit_arrive: None,
+                visit_return: None,
                 delivered: Vec::new(),
                 up: Vec::new(),
                 down: Vec::new(),
@@ -96,6 +102,11 @@ impl Sim {
                         frame,
                     });
                 }
+                Action::Visit { channel, dwell_ms } => {
+                    if n.visit_arrive.is_none() && n.visit_return.is_none() {
+                        n.visit_arrive = Some((self.now.plus(10_000), channel, dwell_ms));
+                    }
+                }
                 Action::ArmTimer(t) => n.timer = t,
                 Action::PeerUp(p) => n.up.push((self.now, p)),
                 Action::PeerDown(m) => n.down.push((self.now, m)),
@@ -116,24 +127,44 @@ impl Sim {
                 .enumerate()
                 .min_by_key(|(_, n)| n.timer)
                 .map(|(i, n)| (i, n.timer));
+            let next_visit = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| {
+                    let a = n.visit_arrive.map(|(t, _, _)| t);
+                    let r = n.visit_return;
+                    match (a, r) {
+                        (Some(ta), Some(tr)) => Some((i, ta.min(tr))),
+                        (Some(ta), None) => Some((i, ta)),
+                        (None, Some(tr)) => Some((i, tr)),
+                        (None, None) => None,
+                    }
+                })
+                .min_by_key(|(_, t)| *t);
             let next_frame = self
                 .flight
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, f)| f.at)
                 .map(|(i, f)| (i, f.at));
-            let (is_frame, idx, at) = match (next_timer, next_frame) {
-                (Some((_, tt)), Some((fi, ft))) if ft <= tt => (true, fi, ft),
-                (Some((ti, tt)), _) => (false, ti, tt),
-                (None, Some((fi, ft))) => (true, fi, ft),
-                (None, None) => return false,
+            let mut best: Option<(u8, usize, Time)> = None;
+            for (kind, opt) in [(0u8, next_frame), (1u8, next_visit), (2u8, next_timer)] {
+                if let Some((idx, at)) = opt
+                    && best.is_none_or(|(_, _, bt)| at < bt)
+                {
+                    best = Some((kind, idx, at));
+                }
+            }
+            let Some((kind, idx, at)) = best else {
+                return false;
             };
             if at > until {
                 self.now = until;
                 return done(self);
             }
             self.now = at.max(self.now);
-            if is_frame {
+            if kind == 0 {
                 let f = self.flight.swap_remove(idx);
                 for j in 0..self.nodes.len() {
                     if j == f.from || self.nodes[j].channel != f.channel {
@@ -150,6 +181,34 @@ impl Sim {
                             rx_time: now,
                             rssi: Some(-40),
                             bytes: &bytes,
+                        },
+                    );
+                }
+            } else if kind == 1 {
+                let now = self.now;
+                if let Some((ta, ch, dwell_ms)) = self.nodes[idx].visit_arrive
+                    && ta <= now
+                {
+                    self.nodes[idx].visit_arrive = None;
+                    self.nodes[idx].channel = ch;
+                    self.nodes[idx].visit_return = Some(now.plus(dwell_ms as u64 * 1000));
+                    self.input(
+                        idx,
+                        Input::RadioChannel {
+                            now,
+                            on_channel: Some(ch),
+                            disabled: false,
+                        },
+                    );
+                } else {
+                    self.nodes[idx].visit_return = None;
+                    self.nodes[idx].channel = self.nodes[idx].home;
+                    self.input(
+                        idx,
+                        Input::RadioChannel {
+                            now,
+                            on_channel: None,
+                            disabled: false,
                         },
                     );
                 }

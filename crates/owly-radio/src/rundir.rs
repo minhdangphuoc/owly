@@ -111,7 +111,10 @@ impl Process {
     }
 
     pub fn signal(&self, signal: Signal) -> bool {
-        self.alive() && kill(Pid::from_raw(self.pid as i32), signal).is_ok()
+        let Ok(pid) = i32::try_from(self.pid) else {
+            return false;
+        };
+        pid > 1 && self.alive() && kill(Pid::from_raw(pid), signal).is_ok()
     }
 
     /// SIGTERM, then SIGKILL if it's still running after `grace`. Returns

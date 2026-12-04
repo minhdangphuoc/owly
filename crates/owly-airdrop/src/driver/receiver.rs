@@ -13,23 +13,61 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use super::staging::Staging;
 use super::tls::{self, Identity};
-use crate::proto::messages::{AskRequest, DiscoverRequest, Offer};
+use crate::proto::messages::{AskFile, AskRequest, DiscoverRequest, Offer};
 use crate::proto::receiver::{Answer, Config, Connection, Event};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most connections from one address at a time.
-const MAX_PER_PEER: usize = 4;
+const MAX_PER_PEER: usize = 8;
 /// An upload must bring at least this much in every `RATE_WINDOW`, about
 /// 1 KiB/s, or it's ended: a trickle would otherwise hold it open for good.
 const MIN_UPLOAD_BYTES: u64 = 32 << 10;
 const RATE_WINDOW: Duration = Duration::from_secs(30);
+/// How long after a completed upload an `/Ask` for the same files from the
+/// same sender counts as a re-send of it.
+const RESEND_WINDOW: Duration = Duration::from_secs(60);
+/// The most completed uploads remembered for spotting re-sends.
+const MAX_RECENT: usize = 16;
+/// The least time between two [`ReceiverEvent::Progress`] of one upload.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Decides when an upload's progress is worth an event: when it changed and
+/// `PROGRESS_INTERVAL` has passed since the last one.
+struct ProgressGate {
+    next: Instant,
+    last: Option<u64>,
+}
+
+impl ProgressGate {
+    fn new(now: Instant) -> Self {
+        ProgressGate { next: now, last: None }
+    }
+
+    fn due(&mut self, now: Instant, received: u64) -> bool {
+        if now < self.next || self.last == Some(received) {
+            return false;
+        }
+        self.next = now + PROGRESS_INTERVAL;
+        self.last = Some(received);
+        true
+    }
+
+    /// The closing event, unless `received` was just reported.
+    fn last_due(&mut self, received: u64) -> bool {
+        if self.last == Some(received) {
+            return false;
+        }
+        self.last = Some(received);
+        true
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -47,9 +85,19 @@ impl Options {
         Options {
             config,
             destination,
-            max_connections: 16,
+            max_connections: 32,
             idle_timeout: Duration::from_secs(60),
         }
+    }
+}
+
+/// Cancels an accepted incoming upload in flight.
+#[derive(Debug, Clone)]
+pub struct CancelHandle(Arc<Notify>);
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        self.0.notify_one();
     }
 }
 
@@ -60,11 +108,18 @@ pub struct Request {
     pub peer: SocketAddrV6,
     pub ask: AskRequest,
     reply: oneshot::Sender<Answer>,
+    cancel: Arc<Notify>,
 }
 
 impl Request {
     pub fn accept(self) {
         let _ = self.reply.send(Answer::Accept);
+    }
+
+    pub fn accept_cancellable(self) -> CancelHandle {
+        let handle = CancelHandle(self.cancel);
+        let _ = self.reply.send(Answer::Accept);
+        handle
     }
 
     pub fn decline(self) {
@@ -88,6 +143,15 @@ pub enum ReceiverEvent {
         id: u64,
         urls: Vec<String>,
     },
+    /// While an upload's body arrives, at most a few times a second, and
+    /// once more when it's complete. `received` counts compressed body
+    /// bytes; `total` is the request's `Content-Length`, `None` when it's
+    /// chunked. It can be dropped when the event channel is full.
+    Progress {
+        id: u64,
+        received: u64,
+        total: Option<u64>,
+    },
     Received {
         id: u64,
         paths: Vec<PathBuf>,
@@ -106,6 +170,100 @@ pub struct Receiver {
     events: mpsc::Sender<ReceiverEvent>,
     ids: Arc<AtomicU64>,
     slots: Arc<Mutex<Slots>>,
+    seen: Arc<Mutex<SeenPeers>>,
+    recent: Arc<Mutex<RecentUploads>>,
+}
+
+/// The uploads completed lately, so a sender that sends one again shows in
+/// the log. Bounded: the oldest is forgotten.
+#[derive(Default)]
+struct RecentUploads(Vec<Recent>);
+
+struct Recent {
+    peer: Ipv6Addr,
+    sender_id: String,
+    files: Vec<AskFile>,
+    at: Instant,
+}
+
+/// How an `/Ask` relates to an upload completed within [`RESEND_WINDOW`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resend {
+    /// Same address and `SenderID`, and a file of the same name.
+    SameName(Duration),
+    /// Same address and `SenderID`, and the very same file list.
+    Identical(Duration),
+}
+
+impl RecentUploads {
+    fn completed(&mut self, peer: Ipv6Addr, sender_id: &str, files: &[AskFile], now: Instant) {
+        self.0
+            .retain(|r| now.duration_since(r.at) < RESEND_WINDOW && !(r.peer == peer && r.files == files));
+        if self.0.len() >= MAX_RECENT {
+            self.0.remove(0);
+        }
+        self.0.push(Recent {
+            peer,
+            sender_id: sender_id.into(),
+            files: files.to_vec(),
+            at: now,
+        });
+    }
+
+    /// Whether this `/Ask` repeats a completed upload, preferring an
+    /// identical one.
+    fn resend(&self, peer: Ipv6Addr, sender_id: &str, files: &[AskFile], now: Instant) -> Option<Resend> {
+        let mut found = None;
+        for r in &self.0 {
+            let age = now.duration_since(r.at);
+            if age >= RESEND_WINDOW || r.peer != peer || r.sender_id != sender_id {
+                continue;
+            }
+            if r.files == files {
+                return Some(Resend::Identical(age));
+            }
+            if r.files.iter().any(|f| files.iter().any(|g| g.name == f.name)) {
+                found = Some(Resend::SameName(age));
+            }
+        }
+        found
+    }
+}
+
+/// The offered files' names for the log, escaped and cut short (SEC-4).
+fn describe_names(files: &[AskFile]) -> String {
+    let names: Vec<String> = files
+        .iter()
+        .take(4)
+        .map(|f| format!("{:?}", f.name.chars().take(64).collect::<String>()))
+        .collect();
+    match files.len() {
+        n if n > 4 => format!("{} and {} more", names.join(", "), n - 4),
+        _ => names.join(", "),
+    }
+}
+
+/// Addresses that have connected, so the first contact from each is logged
+/// where later ones aren't. It tells an owner whether a device ever reached
+/// the receiver. Bounded: the oldest is forgotten.
+#[derive(Default)]
+struct SeenPeers(Vec<Ipv6Addr>);
+
+/// The most addresses [`SeenPeers`] holds.
+const MAX_SEEN: usize = 64;
+
+impl SeenPeers {
+    /// True the first time `ip` is seen.
+    fn first_contact(&mut self, ip: Ipv6Addr) -> bool {
+        if self.0.contains(&ip) {
+            return false;
+        }
+        if self.0.len() >= MAX_SEEN {
+            self.0.remove(0);
+        }
+        self.0.push(ip);
+        true
+    }
 }
 
 /// The connections being served. When every slot is taken, a new connection
@@ -132,7 +290,17 @@ impl Slots {
     /// taken, or `None` if there's no room.
     fn admit(&mut self, peer: Ipv6Addr, max: usize) -> Option<u64> {
         if self.held.values().filter(|s| s.peer == peer).count() >= MAX_PER_PEER {
-            return None;
+            let (&key, _) = self
+                .held
+                .iter()
+                .filter(|(_, s)| s.peer == peer && !s.busy)
+                .min_by_key(|(_, s)| s.progress)?;
+            if let Some(slot) = self.held.remove(&key) {
+                tracing::debug!(peer = %slot.peer, "closing an older idle connection from peer to make room");
+                if let Some(abort) = slot.abort {
+                    abort.abort();
+                }
+            }
         }
         if self.held.len() >= max {
             let (&key, _) = self
@@ -140,10 +308,11 @@ impl Slots {
                 .iter()
                 .filter(|(_, s)| !s.busy)
                 .min_by_key(|(_, s)| s.progress)?;
-            let slot = self.held.remove(&key).unwrap();
-            tracing::debug!(peer = %slot.peer, "closing a quiet connection to make room");
-            if let Some(abort) = slot.abort {
-                abort.abort();
+            if let Some(slot) = self.held.remove(&key) {
+                tracing::debug!(peer = %slot.peer, "closing a quiet connection to make room");
+                if let Some(abort) = slot.abort {
+                    abort.abort();
+                }
             }
         }
         let key = self.next;
@@ -169,7 +338,8 @@ struct Held {
 
 impl Held {
     fn update(&self, f: impl FnOnce(&mut Slot)) {
-        if let Some(slot) = self.slots.lock().unwrap().held.get_mut(&self.key) {
+        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.held.get_mut(&self.key) {
             f(slot);
         }
     }
@@ -177,7 +347,11 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.slots.lock().unwrap().held.remove(&self.key);
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held
+            .remove(&self.key);
     }
 }
 
@@ -201,6 +375,8 @@ impl Receiver {
                 events,
                 ids: Arc::new(AtomicU64::new(1)),
                 slots: Arc::default(),
+                seen: Arc::default(),
+                recent: Arc::default(),
             },
             rx,
         ))
@@ -230,19 +406,37 @@ impl Receiver {
                 continue;
             };
             let max = self.options.max_connections;
-            let Some(key) = self.slots.lock().unwrap().admit(*peer.ip(), max) else {
+            let Some(key) = self
+                .slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .admit(*peer.ip(), max)
+            else {
                 continue;
             };
             let held = Held {
                 slots: self.slots.clone(),
                 key,
             };
+            // The first contact from an address is the line that says an
+            // Apple device reached this receiver at all.
+            if self
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .first_contact(*peer.ip())
+            {
+                tracing::info!(%peer, "AirDrop receiver: first connection from this address");
+            } else {
+                tracing::debug!(%peer, "AirDrop receiver: connection");
+            }
             let task = Task {
                 acceptor: self.acceptor.clone(),
                 options: self.options.clone(),
                 config: self.config.clone(),
                 events: self.events.clone(),
                 ids: self.ids.clone(),
+                recent: self.recent.clone(),
                 peer,
             };
             let handle = tokio::spawn(async move {
@@ -251,7 +445,13 @@ impl Receiver {
                 }
             });
             let abort = handle.abort_handle();
-            if let Some(slot) = self.slots.lock().unwrap().held.get_mut(&key) {
+            if let Some(slot) = self
+                .slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .held
+                .get_mut(&key)
+            {
                 slot.abort = Some(abort);
             }
         }
@@ -271,21 +471,81 @@ fn first_line(bytes: &[u8]) -> String {
     )
 }
 
+/// What `/Discover` carried, for the log. Every string is the sender's, so
+/// it's escaped and cut short (SEC-4). Says what kind of sender asked: one
+/// with a validation record is signed in to iCloud, which a Contacts Only
+/// receiver would check.
+fn describe_discover(request: &DiscoverRequest) -> String {
+    fn short(s: &Option<String>) -> String {
+        match s {
+            Some(s) => format!("{:?}", s.chars().take(64).collect::<String>()),
+            None => "absent".into(),
+        }
+    }
+    format!(
+        "SenderRecordData {}, SenderID {}, SenderComputerName {}, SenderModelName {}",
+        match &request.sender_record {
+            Some(r) => format!("{} bytes", r.len()),
+            None => "absent".into(),
+        },
+        short(&request.sender_id),
+        short(&request.sender_computer_name),
+        short(&request.sender_model_name),
+    )
+}
+
+/// What a failed TLS handshake most likely means, for the log.
+fn handshake_hint(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::TimedOut => {
+            "connected but never finished the handshake: the peer stalled or its frames stopped arriving"
+        }
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => {
+            "the peer closed during the handshake: it may not accept our certificate, or the link dropped"
+        }
+        io::ErrorKind::UnexpectedEof => {
+            "the peer closed before sending a full handshake: it probed the port and left"
+        }
+        _ => "a TLS error: see the message",
+    }
+}
+
 struct Task {
     acceptor: TlsAcceptor,
     options: Arc<Options>,
     config: Arc<Config>,
     events: mpsc::Sender<ReceiverEvent>,
     ids: Arc<AtomicU64>,
+    recent: Arc<Mutex<RecentUploads>>,
     peer: SocketAddrV6,
 }
 
 impl Task {
     async fn run(self, stream: TcpStream, held: &Held) -> io::Result<()> {
         stream.set_nodelay(true)?;
-        let mut tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream))
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        let mut tls = match timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(e)) => {
+                tracing::info!(peer = %self.peer, "TLS handshake failed: {e} ({})", handshake_hint(&e));
+                return Err(e);
+            }
+            Err(_) => {
+                let e = io::Error::from(io::ErrorKind::TimedOut);
+                tracing::info!(peer = %self.peer, "TLS handshake failed: {e} ({})", handshake_hint(&e));
+                return Err(e);
+            }
+        };
+        {
+            let (_, session) = tls.get_ref();
+            tracing::debug!(
+                peer = %self.peer,
+                version = ?session.protocol_version(),
+                client_certificate = session.peer_certificates().is_some_and(|c| !c.is_empty()),
+                "TLS established"
+            );
+        }
         let mut conn = Connection::new(self.config.clone());
         let mut buf = vec![0; 64 << 10];
         let mut timer: Option<Instant> = None;
@@ -297,6 +557,15 @@ impl Task {
         let mut eof = false;
         // Upload bytes in the current rate window, and when it ends.
         let mut window = (0u64, Instant::now() + RATE_WINDOW);
+        let mut gate = ProgressGate::new(Instant::now());
+        // The files of this connection's `/Ask`, and who offered them.
+        let mut offered: Option<(String, Vec<AskFile>)> = None;
+        // When the `/Ask` was accepted, and when the upload was answered.
+        let mut accepted_at: Option<Instant> = None;
+        let mut responded_at: Option<Instant> = None;
+        let mut bytes_after_response = 0u64;
+        let mut legacy_ask = false;
+        let mut cancel_notify: Option<Arc<Notify>> = None;
         loop {
             while let Some(event) = conn.poll() {
                 match event {
@@ -304,6 +573,15 @@ impl Task {
                         if bytes.starts_with(b"HTTP/") {
                             tracing::debug!(peer = %self.peer, "-> {}", first_line(&bytes));
                             held.update(|s| s.progress = Instant::now());
+                            if conn.upload_progress().is_some() && !bytes.starts_with(b"HTTP/1.1 100") {
+                                responded_at = Some(Instant::now());
+                                tracing::info!(
+                                    peer = %self.peer,
+                                    since_accept_ms = accepted_at.map(|t| t.elapsed().as_millis() as u64),
+                                    "/Upload answered: {}",
+                                    first_line(&bytes)
+                                );
+                            }
                         }
                         // Flushed: tokio-rustls may hold a record back
                         // when the socket is busy, and the peer would wait
@@ -313,6 +591,11 @@ impl Task {
                     }
                     Event::SetTimer(after) => timer = after.map(|d| Instant::now() + d),
                     Event::Discovered(request) => {
+                        tracing::info!(
+                            peer = %self.peer,
+                            "/Discover answered as Everyone: {}",
+                            describe_discover(&request)
+                        );
                         let _ = self.events.try_send(ReceiverEvent::Discovered {
                             peer: self.peer,
                             request,
@@ -334,15 +617,47 @@ impl Task {
                                  receiver without SUPPORTS_URL (MDNS-5)"
                             );
                         }
-                        id = self.ids.fetch_add(1, Ordering::Relaxed);
                         held.update(|s| s.busy = true);
+                        legacy_ask = ask.transfer_id.is_none();
+                        if let Offer::Files(files) = &ask.offer {
+                            let resend = self
+                                .recent
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .resend(
+                                    *self.peer.ip(),
+                                    &ask.sender_id,
+                                    files,
+                                    Instant::now(),
+                                );
+                            if let Some(resend) = resend {
+                                let (identical, age) = match resend {
+                                    Resend::Identical(age) => (true, age),
+                                    Resend::SameName(age) => (false, age),
+                                };
+                                tracing::info!(
+                                    peer = %self.peer,
+                                    legacy = ask.transfer_id.is_none(),
+                                    identical,
+                                    "repeated /Ask for {} {:.1} s after a completed upload from this \
+                                     sender: it is sending again",
+                                    describe_names(files),
+                                    age.as_secs_f32()
+                                );
+                            }
+                            offered = Some((ask.sender_id.clone(), files.clone()));
+                        }
+                        id = self.ids.fetch_add(1, Ordering::Relaxed);
                         let (reply, rx) = oneshot::channel();
+                        let cancel = Arc::new(Notify::new());
+                        cancel_notify = Some(cancel.clone());
                         answer = Some(rx);
                         let request = Request {
                             id,
                             peer: self.peer,
                             ask,
                             reply,
+                            cancel,
                         };
                         // Nobody listening, or too busy: the prompt goes
                         // unanswered and times out as a decline.
@@ -351,7 +666,7 @@ impl Task {
                     Event::AskWithdrawn => {
                         answer = None;
                         held.update(|s| s.busy = false);
-                        let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                        let _ = self.events.send(ReceiverEvent::Withdrawn { id }).await;
                     }
                     Event::Urls(urls) => {
                         let _ = self.events.send(ReceiverEvent::Urls { id, urls }).await;
@@ -360,32 +675,90 @@ impl Task {
                         Ok(s) => {
                             staging = Some(s);
                             window = (0, Instant::now() + RATE_WINDOW);
+                            gate = ProgressGate::new(Instant::now());
+                            tracing::debug!(
+                                peer = %self.peer,
+                                since_accept_ms = accepted_at.map(|t| t.elapsed().as_millis() as u64),
+                                "/Upload head: {}",
+                                conn.upload_head().unwrap_or_default()
+                            );
                         }
                         Err(e) => return self.fail(&mut tls, id, e).await,
                     },
                     Event::CreateDir(path) => {
-                        if let Err(e) = staging.as_mut().unwrap().create_dir(&path).await {
+                        let Some(s) = staging.as_mut() else {
+                            let e = io::Error::other("upload without staging");
+                            return self.fail(&mut tls, id, e).await;
+                        };
+                        if let Err(e) = s.create_dir(&path).await {
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
                     Event::CreateFile(path) => {
-                        if let Err(e) = staging.as_mut().unwrap().create_file(&path).await {
+                        let Some(s) = staging.as_mut() else {
+                            let e = io::Error::other("upload without staging");
+                            return self.fail(&mut tls, id, e).await;
+                        };
+                        if let Err(e) = s.create_file(&path).await {
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
                     Event::Data(data) => {
-                        if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+                        let Some(s) = staging.as_mut() else {
+                            let e = io::Error::other("upload without staging");
+                            return self.fail(&mut tls, id, e).await;
+                        };
+                        if let Err(e) = s.write(&data).await {
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
                     Event::EndFile => {
-                        if let Err(e) = staging.as_mut().unwrap().end_file().await {
+                        let Some(s) = staging.as_mut() else {
+                            let e = io::Error::other("upload without staging");
+                            return self.fail(&mut tls, id, e).await;
+                        };
+                        if let Err(e) = s.end_file().await {
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
                     Event::UploadComplete => {
                         held.update(|s| s.busy = false);
-                        let result = staging.take().unwrap().finish().await;
+                        let since_accept = accepted_at.map(|t| t.elapsed());
+                        // Whether the sender had finished its request when
+                        // the archive ended says what an early answer
+                        // (UP-11) meets.
+                        tracing::info!(
+                            peer = %self.peer,
+                            legacy = legacy_ask,
+                            body_bytes = conn.upload_progress().map(|p| p.0),
+                            content_length = ?conn.upload_progress().and_then(|p| p.1),
+                            body_ended = ?conn.upload_body_ended(),
+                            since_accept_ms = since_accept.map(|t| t.as_millis() as u64),
+                            "upload complete"
+                        );
+                        if let Some((received, total)) = conn.upload_progress()
+                            && gate.last_due(received)
+                        {
+                            let _ = self.events.try_send(ReceiverEvent::Progress { id, received, total });
+                        }
+                        let Some(s) = staging.take() else {
+                            let e = io::Error::other("upload without staging");
+                            return self.fail(&mut tls, id, e).await;
+                        };
+                        let result = s.finish().await;
+                        if result.is_ok()
+                            && let Some((sender_id, files)) = &offered
+                        {
+                            self.recent
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .completed(
+                                    *self.peer.ip(),
+                                    sender_id,
+                                    files,
+                                    Instant::now(),
+                                );
+                        }
                         conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
                         let event = match result {
                             Ok(paths) => ReceiverEvent::Received { id, paths },
@@ -404,16 +777,35 @@ impl Task {
                     }
                     Event::Close => {
                         let _ = tls.shutdown().await;
+                        if let Some(at) = responded_at {
+                            tracing::info!(
+                                peer = %self.peer,
+                                peer_closed_first = eof,
+                                after_response_ms = at.elapsed().as_millis() as u64,
+                                bytes_after_response,
+                                "upload connection closed"
+                            );
+                        }
                         return Ok(());
                     }
                 }
+            }
+            if staging.is_some()
+                && let Some((received, total)) = conn.upload_progress()
+                && gate.due(Instant::now(), received)
+            {
+                let _ = self.events.try_send(ReceiverEvent::Progress { id, received, total });
             }
             let prompting = answer.is_some();
             tokio::select! {
                 read = tls.read(&mut buf), if !eof => {
                     match read {
                         Ok(0) => {
-                            tracing::debug!(peer = %self.peer, "<- end of stream");
+                            tracing::debug!(
+                                peer = %self.peer,
+                                after_response_ms = responded_at.map(|t| t.elapsed().as_millis() as u64),
+                                "<- end of stream"
+                            );
                             eof = true;
                             conn.receive_eof();
                         }
@@ -423,6 +815,9 @@ impl Task {
                             }
                             let now = Instant::now();
                             idle = now + idle_timeout;
+                            if responded_at.is_some() {
+                                bytes_after_response += n as u64;
+                            }
                             if staging.is_some() {
                                 window.0 += n as u64;
                                 if now >= window.1 {
@@ -439,7 +834,7 @@ impl Task {
                         // it any prompt or upload.
                         Err(e) => {
                             if prompting {
-                                let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                                let _ = self.events.send(ReceiverEvent::Withdrawn { id }).await;
                             }
                             if staging.is_some() {
                                 let _ = self.events.send(ReceiverEvent::Failed { id, reason: e.to_string() }).await;
@@ -452,24 +847,50 @@ impl Task {
                     timer = None;
                     if answer.take().is_some() {
                         held.update(|s| s.busy = false);
-                        let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                        let _ = self.events.send(ReceiverEvent::Withdrawn { id }).await;
                     }
                     conn.timeout();
                 }
                 () = sleep_until(idle), if !prompting && timer.is_none() => {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                reply = async { answer.as_mut().unwrap().await }, if prompting => {
+                reply = async {
+                    match answer.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                }, if prompting => {
                     answer = None;
                     // A dropped request is a decline.
                     let reply = reply.unwrap_or(Answer::Decline);
                     if reply == Answer::Decline {
                         held.update(|s| s.busy = false);
+                    } else {
+                        accepted_at = Some(Instant::now());
                     }
                     conn.answer(reply);
                     // The prompt's time doesn't count: the sender gets the
                     // whole idle time for its `/Upload`.
                     idle = Instant::now() + idle_timeout;
+                }
+                () = async {
+                    match cancel_notify.as_ref() {
+                        Some(n) => n.notified().await,
+                        None => std::future::pending().await,
+                    }
+                }, if accepted_at.is_some() && cancel_notify.is_some() => {
+                    drop(staging.take());
+                    held.update(|s| s.busy = false);
+                    let _ = tls
+                        .write_all(&crate::proto::http::response(
+                            401,
+                            &[("Connection", "close")],
+                            b"",
+                        ))
+                        .await;
+                    let _ = tls.flush().await;
+                    let _ = tls.shutdown().await;
+                    return Ok(());
                 }
             }
         }
@@ -504,6 +925,212 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_is_throttled_and_skips_repeats() {
+        let t0 = Instant::now();
+        let mut gate = ProgressGate::new(t0);
+        assert!(gate.due(t0, 10));
+        assert!(!gate.due(t0 + Duration::from_millis(100), 20));
+        assert!(!gate.due(t0 + Duration::from_millis(300), 10));
+        assert!(gate.due(t0 + Duration::from_millis(300), 20));
+        // The closing event is sent unless it repeats the last.
+        assert!(!gate.last_due(20));
+        assert!(gate.last_due(30));
+    }
+
+    fn file(name: &str) -> AskFile {
+        AskFile {
+            name: name.into(),
+            file_type: "public.png".into(),
+            size: None,
+            bom_path: format!("./{name}"),
+            is_directory: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_ask_is_recognised_for_a_minute() {
+        let t0 = Instant::now();
+        let mut recent = RecentUploads::default();
+        let files = [file("IMG_0237.PNG")];
+        recent.completed(addr(1), "1f42a0a9bebe", &files, t0);
+        let at = t0 + Duration::from_secs(4);
+        assert_eq!(
+            recent.resend(addr(1), "1f42a0a9bebe", &files, at),
+            Some(Resend::Identical(Duration::from_secs(4)))
+        );
+        // The same name among other files, or with another type: seen, but
+        // not identical.
+        let mut other = file("IMG_0237.PNG");
+        other.file_type = "public.jpeg".into();
+        assert_eq!(
+            recent.resend(addr(1), "1f42a0a9bebe", &[other], at),
+            Some(Resend::SameName(Duration::from_secs(4)))
+        );
+        assert_eq!(
+            recent.resend(addr(1), "1f42a0a9bebe", &[file("a"), file("IMG_0237.PNG")], at),
+            Some(Resend::SameName(Duration::from_secs(4)))
+        );
+        // Another file, sender, address, or a minute later: not a re-send.
+        assert_eq!(recent.resend(addr(1), "1f42a0a9bebe", &[file("IMG_0238.PNG")], at), None);
+        assert_eq!(recent.resend(addr(1), "000000000000", &files, at), None);
+        assert_eq!(recent.resend(addr(2), "1f42a0a9bebe", &files, at), None);
+        assert_eq!(recent.resend(addr(1), "1f42a0a9bebe", &files, t0 + RESEND_WINDOW), None);
+        // A re-send that completes counts from its own time, and the list
+        // stays bounded.
+        recent.completed(addr(1), "1f42a0a9bebe", &files, t0 + Duration::from_secs(50));
+        assert_eq!(recent.0.len(), 1);
+        assert!(recent.resend(addr(1), "1f42a0a9bebe", &files, t0 + Duration::from_secs(100)).is_some());
+        for n in 0..2 * MAX_RECENT as u16 {
+            recent.completed(addr(10 + n), "x", &files, t0 + Duration::from_secs(100));
+        }
+        assert_eq!(recent.0.len(), MAX_RECENT);
+    }
+
+    // spec: SEC-4
+    #[test]
+    fn file_names_in_the_log_are_escaped_and_few() {
+        let files: Vec<AskFile> = ["a\nb", "2", "3", "4", "5", "6"].into_iter().map(file).collect();
+        assert_eq!(describe_names(&files), r#""a\nb", "2", "3", "4" and 2 more"#);
+        assert_eq!(describe_names(&files[1..2]), r#""2""#);
+    }
+
+    /// A receiver on the loopback address, and where it saves.
+    async fn serve() -> (SocketAddrV6, mpsc::Receiver<ReceiverEvent>, tempfile::TempDir) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::new("Receiver");
+        let (receiver, events) = Receiver::bind(
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            &Identity::generate().unwrap(),
+            Options::new(config, dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+        let addr = receiver.local_addr().unwrap();
+        tokio::spawn(receiver.run());
+        (addr, events, dir)
+    }
+
+    /// Sends a legacy `/Ask` for `a.txt` and its `/Upload` on one
+    /// connection, as an iPad does, accepting the prompt if there is one.
+    /// Returns the two status lines and whether the receiver then closed.
+    async fn legacy_transfer(
+        addr: SocketAddrV6,
+        events: &mut mpsc::Receiver<ReceiverEvent>,
+        prompted: bool,
+    ) -> (String, String, bool) {
+        use crate::proto::archive::compress::{Compressor, Encoder};
+        use crate::proto::archive::cpio::{Entry, odc_header, odc_trailer};
+        use crate::proto::plist::{self, Dict, Value};
+        use crate::proto::{http, sender::ResponseReader};
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(tls::client_config(None).unwrap());
+        let mut tls = connector.connect(tls::server_name(), stream).await.unwrap();
+        let mut reader = ResponseReader::new();
+        let mut buf = vec![0; 16 << 10];
+
+        let ask = plist::to_bytes(&Value::Dict(Dict::from([
+            ("SenderID".into(), Value::String("1f42a0a9bebe".into())),
+            ("SenderComputerName".into(), Value::String("iPad".into())),
+            (
+                "Files".into(),
+                Value::Array(vec![Value::Dict(Dict::from([
+                    ("FileName".into(), Value::String("a.txt".into())),
+                    ("FileBomPath".into(), Value::String("./a.txt".into())),
+                    ("FileIsDirectory".into(), Value::Bool(false)),
+                    ("FileType".into(), Value::String("public.plain-text".into())),
+                ]))]),
+            ),
+        ])));
+        let mut request = http::post_head("/Ask", &[("Content-Length", &ask.len().to_string())]);
+        request.extend(ask);
+        tls.write_all(&request).await.unwrap();
+        tls.flush().await.unwrap();
+        if prompted {
+            match timeout(Duration::from_secs(10), events.recv()).await {
+                Ok(Some(ReceiverEvent::Request(request))) => request.accept(),
+                other => panic!("no prompt: {other:?}"),
+            }
+        }
+        let ask_status = loop {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed before answering /Ask");
+            if let Some(response) = reader.receive(&buf[..n]).unwrap() {
+                break response.status.to_string();
+            }
+        };
+
+        let data = b"hello";
+        let mut raw = odc_header(&Entry {
+            name: "./a.txt".into(),
+            mode: 0o100644,
+            size: data.len() as u64,
+            nlink: 1,
+            ino: 1,
+            uid: 501,
+            gid: 20,
+            mtime: 0,
+        });
+        raw.extend_from_slice(data);
+        raw.extend(odc_trailer());
+        let mut encoder = Encoder::new(Compressor::Gzip, flate2::Compression::fast());
+        let mut body = encoder.write(&raw);
+        body.extend(encoder.finish());
+        let mut request = http::post_head(
+            "/Upload",
+            &[("Content-Type", "application/x-cpio"), ("Transfer-Encoding", "chunked")],
+        );
+        request.extend(http::chunk(&body));
+        request.extend(http::chunk(b""));
+        tls.write_all(&request).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut reader = ResponseReader::new();
+        let upload_status = loop {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed before answering /Upload");
+            if let Some(response) = reader.receive(&buf[..n]).unwrap() {
+                break response.status.to_string();
+            }
+        };
+        // Whether the receiver closes its side within a second.
+        let closed = matches!(timeout(Duration::from_secs(1), tls.read(&mut buf)).await, Ok(Ok(0)));
+        (ask_status, upload_status, closed)
+    }
+
+    fn saved(dir: &tempfile::TempDir) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn next_received(events: &mut mpsc::Receiver<ReceiverEvent>) {
+        loop {
+            match timeout(Duration::from_secs(10), events.recv()).await {
+                Ok(Some(ReceiverEvent::Received { .. })) => return,
+                Ok(Some(_)) => {}
+                other => panic!("nothing received: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resend_is_saved_as_a_second_copy_and_closed() {
+        let (addr, mut events, dir) = serve().await;
+        for _ in 0..2 {
+            let (ask, upload, closed) = legacy_transfer(addr, &mut events, true).await;
+            assert_eq!((ask.as_str(), upload.as_str()), ("200", "200"));
+            // A chunked upload is answered and then closed from this side.
+            assert!(closed);
+            next_received(&mut events).await;
+        }
+        assert_eq!(saved(&dir), ["a (1).txt", "a.txt"]);
+    }
 
     fn addr(n: u16) -> Ipv6Addr {
         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n)
@@ -540,10 +1167,61 @@ mod tests {
     #[test]
     fn one_address_gets_a_few_connections() {
         let mut slots = Slots::default();
+        let mut keys = Vec::new();
         for _ in 0..MAX_PER_PEER {
-            assert!(slots.admit(addr(1), 16).is_some());
+            keys.push(slots.admit(addr(1), 16).unwrap());
+        }
+        // An idle connection from the same peer is evicted to admit a fresh /Discover.
+        let replaced = slots.admit(addr(1), 16).unwrap();
+        assert_eq!(slots.held.values().filter(|s| s.peer == addr(1)).count(), MAX_PER_PEER);
+        assert!(slots.held.contains_key(&replaced));
+        // If every slot for that peer is busy, further connections from it are refused.
+        for s in slots.held.values_mut().filter(|s| s.peer == addr(1)) {
+            s.busy = true;
         }
         assert_eq!(slots.admit(addr(1), 16), None);
         assert!(slots.admit(addr(2), 16).is_some());
+    }
+
+    #[test]
+    fn the_first_contact_from_each_address_is_marked() {
+        let mut seen = SeenPeers::default();
+        assert!(seen.first_contact(addr(1)));
+        assert!(!seen.first_contact(addr(1)));
+        assert!(seen.first_contact(addr(2)));
+        // Bounded: the oldest is forgotten and counts as new again.
+        for n in 3..3 + MAX_SEEN as u16 {
+            seen.first_contact(addr(n));
+        }
+        assert_eq!(seen.0.len(), MAX_SEEN);
+        assert!(seen.first_contact(addr(1)));
+    }
+
+    // spec: DISC-2, SEC-4
+    #[test]
+    fn discover_log_escapes_and_truncates_the_senders_strings() {
+        let request = DiscoverRequest {
+            sender_record: Some(vec![0; 1234]),
+            sender_computer_name: Some("evil\nname\u{1b}[31m".into()),
+            sender_model_name: None,
+            sender_id: Some("x".repeat(500)),
+        };
+        let line = describe_discover(&request);
+        assert!(line.contains("SenderRecordData 1234 bytes"));
+        assert!(line.contains("SenderModelName absent"));
+        assert!(!line.contains('\n') && !line.contains('\u{1b}'));
+        assert!(line.contains(r"evil\nname"));
+        // 64 characters of the ID and its quotes, not 500.
+        assert!(line.len() < 300, "{}", line.len());
+        assert!(describe_discover(&DiscoverRequest::default()).contains("SenderRecordData absent"));
+    }
+
+    #[test]
+    fn handshake_hints_name_the_likely_cause() {
+        let hint = |kind| handshake_hint(&io::Error::from(kind));
+        assert!(hint(io::ErrorKind::TimedOut).contains("never finished"));
+        assert!(hint(io::ErrorKind::ConnectionReset).contains("certificate"));
+        assert!(hint(io::ErrorKind::UnexpectedEof).contains("probed"));
+        assert!(hint(io::ErrorKind::InvalidData).contains("TLS error"));
     }
 }

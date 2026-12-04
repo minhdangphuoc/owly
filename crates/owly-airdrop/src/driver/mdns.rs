@@ -4,16 +4,20 @@
 
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::sleep;
+use tokio::time::{interval, sleep};
 
 use crate::proto::mdns::{
-    self, Announcer, Browser, Burst, MDNS_GROUP, MDNS_PORT, Message, Service,
+    self, Announcer, Browser, Burst, MDNS_GROUP, MDNS_PORT, Message, ResponderStats, Service,
 };
+
+/// How often the responder logs what it has sent and heard, when that
+/// changed.
+const STATS_EVERY: Duration = Duration::from_secs(10);
 
 /// DNS-SD on the interface with this scope ID.
 #[derive(Debug, Clone)]
@@ -25,6 +29,29 @@ pub struct Mdns {
 /// A registered service, withdrawn when dropped.
 pub struct Registration {
     _stop: oneshot::Sender<()>,
+    control: mpsc::UnboundedSender<Control>,
+}
+
+/// What a running responder can be told.
+enum Control {
+    AnnounceNow,
+    SetBurst(Option<Burst>),
+}
+
+impl Registration {
+    /// Starts the announcement schedule over, so the next copy goes out now
+    /// and a whole burst follows: for a peer that has just appeared and
+    /// would otherwise wait out the pause. Does nothing once withdrawn.
+    pub fn announce_now(&self) {
+        let _ = self.control.send(Control::AnnounceNow);
+    }
+
+    /// Changes the burst of the running registration, and restarts it. The
+    /// service stays published: no goodbye goes out, so a peer keeps its
+    /// listing across the change (MDNS-7).
+    pub fn set_burst(&self, burst: Option<Burst>) {
+        let _ = self.control.send(Control::SetBurst(burst));
+    }
 }
 
 /// A running browse, which stops when dropped.
@@ -54,9 +81,13 @@ impl Mdns {
     pub async fn register(&self, service: Service) -> io::Result<Registration> {
         let socket = self.socket()?;
         let (stop, stopped) = oneshot::channel::<()>();
+        let (control, commands) = mpsc::unbounded_channel();
         let this = self.clone();
-        tokio::spawn(async move { this.respond(socket, service, stopped).await });
-        Ok(Registration { _stop: stop })
+        tokio::spawn(async move { this.respond(socket, service, stopped, commands).await });
+        Ok(Registration {
+            _stop: stop,
+            control,
+        })
     }
 
     /// Browses `_airdrop._tcp` until the browse is dropped (MDNS-6).
@@ -107,35 +138,96 @@ impl Mdns {
         socket: UdpSocket,
         service: Service,
         mut stopped: oneshot::Receiver<()>,
+        mut commands: mpsc::UnboundedReceiver<Control>,
     ) {
         let group = self.group();
         let announcement = service.announcement();
         let mut announcer = Announcer::new(self.burst, Instant::now());
+        let mut stats = ResponderStats::default();
+        let mut logged = stats.clone();
+        let mut every = interval(STATS_EVERY);
         let mut buf = vec![0; mdns::MAX_MESSAGE];
+        tracing::info!(
+            instance = %service.instance,
+            host = %service.host,
+            port = service.port,
+            addr = %service.addr,
+            flags = format_args!("{:#x}", service.flags),
+            burst = ?self.burst,
+            "mDNS: publishing _airdrop._tcp"
+        );
         loop {
             let next = announcer.next_timer();
             let wait = next.map(|at| at.saturating_duration_since(Instant::now()));
             tokio::select! {
                 _ = &mut stopped => break,
+                command = commands.recv() => match command {
+                    Some(Control::AnnounceNow) => announcer.restart(Instant::now()),
+                    Some(Control::SetBurst(burst)) => {
+                        tracing::debug!(?burst, "mDNS: announce burst changed");
+                        announcer.set_burst(burst, Instant::now());
+                    }
+                    // The registration was dropped.
+                    None => break,
+                },
                 () = sleep(wait.unwrap_or_default()), if wait.is_some() => {
                     if announcer.on_timer(Instant::now()) {
-                        let _ = socket.send_to(&announcement, group).await;
+                        match socket.send_to(&announcement, group).await {
+                            Ok(_) => {
+                                stats.announce_result(true);
+                            }
+                            Err(e) => {
+                                if stats.announce_result(false) {
+                                    tracing::warn!(
+                                        refused = stats.announce_errors,
+                                        "mDNS: announcement not sent: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = every.tick() => {
+                    if stats != logged {
+                        tracing::info!("mDNS: {}", stats.summary());
+                        logged = stats.clone();
                     }
                 }
                 received = socket.recv_from(&mut buf) => {
                     let Ok((n, from)) = received else { continue };
                     let Some(from) = self.on_this_link(from) else { continue };
+                    // Our own browser shares this port and sends from our
+                    // address; it says nothing about other nodes.
+                    let own = *from.ip() == service.addr;
                     let Ok(query) = Message::decode(&buf[..n]) else { continue };
-                    let Some(reply) = service.answer(&query, from.port() != MDNS_PORT) else { continue };
+                    let reply = service.answer(&query, from.port() != MDNS_PORT);
+                    if !own && !query.response {
+                        let ours = service.asks_about(&query);
+                        if stats.heard_query(*from.ip(), ours, reply.is_some()) {
+                            tracing::info!(
+                                %from,
+                                about_us = ours,
+                                questions = query.questions.len(),
+                                "mDNS: first query from this node"
+                            );
+                        }
+                    }
+                    let Some(reply) = reply else { continue };
                     let to = if reply.unicast { from } else { group };
                     // RFC 6762 §6: a short random delay for shared records
                     // isn't needed with one responder per link.
-                    let _ = socket.send_to(&reply.message, to).await;
+                    if let Err(e) = socket.send_to(&reply.message, to).await {
+                        tracing::debug!(%to, "mDNS: reply not sent: {e}");
+                    }
                 }
             }
         }
-        // Withdraw the records (RFC 6762 §10.1).
-        let _ = socket.send_to(&service.goodbye(), group).await;
+        // Withdraw the records (RFC 6762 §10.1), repeating once to absorb transient multicast loss.
+        let goodbye = service.goodbye();
+        let _ = socket.send_to(&goodbye, group).await;
+        sleep(Duration::from_millis(60)).await;
+        let _ = socket.send_to(&goodbye, group).await;
+        tracing::info!("mDNS: withdrawn; {}", stats.summary());
     }
 
     async fn browse_loop(

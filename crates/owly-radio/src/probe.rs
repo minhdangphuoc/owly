@@ -284,6 +284,7 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
         return caps;
     }
     match station.quirk.mode {
+        Mode::Fixed => caps.missing.push(missing("backend", "Fixed mode requires the MediaTek backend.")),
         Mode::Shared => match ops.link_freq(&station.name) {
             None => caps.missing.push(missing(
                 "radio",

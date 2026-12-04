@@ -199,7 +199,7 @@ impl Injection {
     async fn undo(&mut self) -> Result<(), Error> {
         let journal = self.journal()?;
         let ops = self.ops.clone();
-        tokio::task::spawn_blocking(move || journal.lock().unwrap().undo(&*ops))
+        tokio::task::spawn_blocking(move || journal.lock().unwrap_or_else(|e| e.into_inner()).undo(&*ops))
             .await
             .map_err(|e| Error::no_radio(e.to_string()))?
             .map_err(Error::no_radio)
@@ -229,7 +229,7 @@ impl Injection {
             let ops = ops.clone();
             let journal = journal.clone();
             tokio::task::spawn_blocking(move || {
-                setup::prepare(&*ops, &settings, &mut journal.lock().unwrap())
+                setup::prepare(&*ops, &settings, &mut journal.lock().unwrap_or_else(|e| e.into_inner()))
             })
             .await
             .map_err(|e| Error::no_radio(e.to_string()))??
@@ -288,6 +288,7 @@ impl Injection {
             mac,
             addr: mac.link_local(),
             announce: Some(announce),
+            managed_monitor: false,
             peers,
             state,
         })
@@ -338,7 +339,7 @@ impl Backend for Injection {
             return Ok(());
         }
         let journal = self.journal()?;
-        if journal.lock().unwrap().is_empty() {
+        if journal.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return Ok(());
         }
         tracing::info!("undoing the radio session a previous process left");

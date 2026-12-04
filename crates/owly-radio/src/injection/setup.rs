@@ -57,6 +57,7 @@ pub(crate) fn prepare(
         station,
     };
     let result = match s.station.quirk.mode {
+        Mode::Fixed => Err(Error::not_now("Fixed mode requires the MediaTek backend.")),
         Mode::Shared => s.shared(),
         Mode::Exclusive | Mode::ActiveMonitor => s.exclusive(),
         Mode::Concurrent => s.concurrent(),
@@ -276,7 +277,8 @@ impl Setup<'_> {
             self.monitor(Kind::Monitor { active: false }, sta_mac)?;
             freq
         };
-        let channel = social_channel(freq).expect("a social channel");
+        let channel = social_channel(freq)
+            .ok_or_else(|| Error::not_now("No social channel available."))?;
         tracing::info!(
             station = %name, driver = %self.station.driver, channel,
             "{mode} mode on channel {channel}"
@@ -512,7 +514,8 @@ impl Setup<'_> {
         let conf = run.file("hostapd.conf");
         let log = run.file("hostapd.log");
         for &f in freqs {
-            let channel = social_channel(f).expect("a social channel");
+            let channel = social_channel(f)
+                .ok_or_else(|| Error::not_now("No social channel available."))?;
             write_hostapd_conf(&conf, channel)
                 .map_err(|e| Error::no_radio(format!("{}: {e}", conf.display())))?;
             let mut child = spawn_hostapd(&hostapd, &conf, &log)
@@ -627,6 +630,7 @@ fn write_hostapd_conf(path: &Path, channel: u8) -> std::io::Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
         .mode(0o600)
         .open(path)?;
     f.write_all(conf.as_bytes())
@@ -638,6 +642,7 @@ fn spawn_hostapd(binary: &Path, conf: &Path, log: &Path) -> std::io::Result<Chil
     let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
         .open(log)?;
     Command::new(binary)
         .arg(conf)

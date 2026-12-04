@@ -38,9 +38,11 @@ const CLASS_IN: u16 = 1;
 /// question.
 const CLASS_TOP: u16 = 0x8000;
 
-/// RFC 6762 §10: host records live 120 s, others 75 minutes.
+/// Host and service records both use a 120 s TTL so that after an abrupt
+/// power-off, reboot, or lost goodbye packet, macOS/iOS mDNS caches expire
+/// stale entries in 2 minutes instead of holding PTR/TXT for 75 minutes.
 const HOST_TTL: u32 = 120;
-const OTHER_TTL: u32 = 4500;
+const OTHER_TTL: u32 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -265,8 +267,10 @@ impl Message {
 
 fn encode_name(name: &Name, out: &mut Vec<u8>) {
     for label in &name.0 {
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
+        let bytes = label.as_bytes();
+        let bytes = &bytes[..bytes.len().min(63)];
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
     }
     out.push(0);
 }
@@ -477,11 +481,13 @@ impl Service {
         .encode()
     }
 
-    /// The same records with TTL 0, withdrawing them (RFC 6762 §10.1).
+    /// The same records with TTL 0 and cache-flush cleared, withdrawing them
+    /// (RFC 6762 §10.1).
     pub fn goodbye(&self) -> Vec<u8> {
         let mut answers = self.records();
         for r in &mut answers {
             r.ttl = 0;
+            r.cache_flush = false;
         }
         Message {
             response: true,
@@ -570,6 +576,24 @@ impl Service {
     }
 }
 
+impl Service {
+    /// Whether any question in `query` is about this service: its type,
+    /// its instance or its host. A query can be about it and still get no
+    /// reply, when the asker's known answers suppress it (RFC 6762 §7.1), so
+    /// this tells a diagnostic that apart from a query for something else.
+    pub fn asks_about(&self, query: &Message) -> bool {
+        if query.response {
+            return false;
+        }
+        let instance = Name::instance(&self.instance);
+        let host = Name::host(&self.host);
+        query
+            .questions
+            .iter()
+            .any(|q| q.name == Name::service() || q.name == instance || q.name == host)
+    }
+}
+
 /// Repeated unsolicited announcements, for a radio that doesn't carry the
 /// records in its Service Response TLV (MDNS-7). The radio layer picks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,6 +633,23 @@ impl Announcer {
         self.next
     }
 
+    /// Starts the schedule over: the next announcement is due now, and a
+    /// burst begins again. For a peer that has only just appeared, which
+    /// the pause since the last burst would otherwise keep waiting.
+    pub fn restart(&mut self, now: Instant) {
+        self.sent = 0;
+        self.next = Some(now);
+    }
+
+    /// Changes the burst of a running announcer and restarts it.
+    pub fn set_burst(&mut self, burst: Option<Burst>, now: Instant) {
+        self.burst = burst.map(|b| Burst {
+            count: b.count.max(1),
+            ..b
+        });
+        self.restart(now);
+    }
+
     /// Whether to send the announcement now.
     pub fn on_timer(&mut self, now: Instant) -> bool {
         match self.next {
@@ -623,6 +664,86 @@ impl Announcer {
             Some(b) => Some(now + b.interval),
         };
         true
+    }
+}
+
+/// The most distinct query sources a [`ResponderStats`] remembers.
+const MAX_SOURCES: usize = 32;
+
+/// What a responder has sent and heard, for the diagnostic log. A receiver
+/// nobody lists is either not heard (nothing here moves) or heard and not
+/// answered (`unanswered` moves), and the first tells which peers' mDNS
+/// reaches this node at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResponderStats {
+    /// Unsolicited announcements the socket took.
+    pub announced: u64,
+    /// Announcements the socket refused.
+    pub announce_errors: u64,
+    /// Queries heard on the link, whatever they asked, from other nodes.
+    pub queries: u64,
+    /// Of those, the ones about this service.
+    pub about_us: u64,
+    /// Replies sent.
+    pub answered: u64,
+    /// Queries about this service that got no reply (known-answer
+    /// suppression, RFC 6762 §7.1).
+    pub unanswered: u64,
+    sources: Vec<Ipv6Addr>,
+}
+
+impl ResponderStats {
+    /// Counts a query from `from`. True when `from` hadn't been heard
+    /// before, so the caller can log the first one in full.
+    pub fn heard_query(&mut self, from: Ipv6Addr, about_us: bool, answered: bool) -> bool {
+        self.queries += 1;
+        if about_us {
+            self.about_us += 1;
+            if answered {
+                self.answered += 1;
+            } else {
+                self.unanswered += 1;
+            }
+        }
+        if self.sources.contains(&from) {
+            return false;
+        }
+        if self.sources.len() >= MAX_SOURCES {
+            self.sources.remove(0);
+        }
+        self.sources.push(from);
+        true
+    }
+
+    /// Counts an announcement attempt. True when a failure is worth a log
+    /// line: the first few, then every hundredth.
+    pub fn announce_result(&mut self, ok: bool) -> bool {
+        if ok {
+            self.announced += 1;
+            return false;
+        }
+        self.announce_errors += 1;
+        self.announce_errors <= 3 || self.announce_errors.is_multiple_of(100)
+    }
+
+    /// How many distinct nodes have queried, up to the memory limit.
+    pub fn sources(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// One log line.
+    pub fn summary(&self) -> String {
+        format!(
+            "announced {} (refused {}), queries heard {} from {} node(s), about us {} \
+             (answered {}, suppressed {})",
+            self.announced,
+            self.announce_errors,
+            self.queries,
+            self.sources.len(),
+            self.about_us,
+            self.answered,
+            self.unanswered
+        )
     }
 }
 
@@ -1120,5 +1241,115 @@ mod tests {
         assert!(matches!(b.poll_event(), Some(BrowseEvent::Found(f)) if f.addr == s.addr));
         b.on_timer(start + MAX_TTL + Duration::from_secs(1));
         assert_eq!(b.poll_event(), Some(BrowseEvent::Lost(s.instance)));
+    }
+
+    // spec: MDNS-7
+    #[test]
+    fn restart_begins_a_burst_at_once() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut a = Announcer::new(Some(SHARED), start);
+        // Run to the pause after the first burst.
+        for _ in 0..3 {
+            let at = a.next_timer().unwrap();
+            assert!(a.on_timer(at));
+        }
+        let paused = a.next_timer().unwrap();
+        assert_eq!(paused - start, ms(3100));
+        // A peer appears one second into the pause: announce now, in a
+        // whole burst again.
+        let now = start + ms(1100);
+        a.restart(now);
+        assert_eq!(a.next_timer(), Some(now));
+        let mut at = Vec::new();
+        for _ in 0..3 {
+            let t = a.next_timer().unwrap();
+            assert!(a.on_timer(t));
+            at.push(t - now);
+        }
+        assert_eq!(at, [0, 50, 100].map(ms));
+        assert_eq!(a.next_timer().unwrap() - now, ms(3100));
+    }
+
+    #[test]
+    fn set_burst_changes_the_rate_without_a_withdrawal() {
+        let start = Instant::now();
+        let mut a = Announcer::new(Some(FIXED), start);
+        let slow = Burst {
+            count: 4,
+            interval: Duration::from_millis(500),
+            pause: Duration::from_secs(10),
+        };
+        let at = a.next_timer().unwrap();
+        a.on_timer(at);
+        a.set_burst(Some(slow), at);
+        let mut sent = 0;
+        let mut t = a.next_timer().unwrap();
+        while t - at < Duration::from_secs(5) {
+            assert!(a.on_timer(t));
+            sent += 1;
+            t = a.next_timer().unwrap();
+        }
+        // Four copies, then the 10 s pause: nothing within five seconds.
+        assert_eq!(sent, 4);
+        a.set_burst(None, t);
+        assert_eq!(a.next_timer(), Some(t));
+    }
+
+    #[test]
+    fn asks_about_tells_ours_from_other_services() {
+        let s = service();
+        let query = |name: Name| Message {
+            questions: vec![Question {
+                name,
+                qtype: rtype::PTR,
+                unicast: false,
+            }],
+            ..Message::default()
+        };
+        assert!(s.asks_about(&query(Name::service())));
+        assert!(s.asks_about(&query(Name::instance(&s.instance))));
+        assert!(s.asks_about(&query(Name::host(&s.host))));
+        assert!(!s.asks_about(&query(Name::new(&["_companion-link", "_tcp", "local"]))));
+        // Known-answer suppression: about us, but no reply.
+        let mut known = query(Name::service());
+        known.answers.push(s.records()[0].clone());
+        assert!(s.asks_about(&known));
+        assert!(s.answer(&known, false).is_none());
+        // A response isn't a question.
+        let mut response = query(Name::service());
+        response.response = true;
+        assert!(!s.asks_about(&response));
+    }
+
+    #[test]
+    fn responder_stats_remember_each_asker_once() {
+        let mut st = ResponderStats::default();
+        let ipad: Ipv6Addr = "fe80::e810:1ff:fecd:4cf1".parse().unwrap();
+        let mac: Ipv6Addr = "fe80::582d:b0ff:fe01:fb14".parse().unwrap();
+        assert!(st.heard_query(ipad, false, false));
+        assert!(!st.heard_query(ipad, true, true));
+        assert!(st.heard_query(mac, true, false));
+        assert_eq!(
+            (st.queries, st.about_us, st.answered, st.unanswered),
+            (3, 2, 1, 1)
+        );
+        assert_eq!(st.sources(), 2);
+        assert!(st.summary().contains("queries heard 3 from 2 node(s)"));
+        // The list is bounded.
+        for n in 0..100u16 {
+            st.heard_query(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 1, n), false, false);
+        }
+        assert_eq!(st.sources(), MAX_SOURCES);
+    }
+
+    #[test]
+    fn announce_failures_are_logged_sparingly() {
+        let mut st = ResponderStats::default();
+        assert!(!st.announce_result(true));
+        let logged = (0..250).filter(|_| st.announce_result(false)).count();
+        // The first three, then the 100th and 200th.
+        assert_eq!(logged, 5);
+        assert_eq!((st.announced, st.announce_errors), (1, 250));
     }
 }

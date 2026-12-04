@@ -134,7 +134,7 @@ fn blank_tlvs(f: &mut [u8]) {
             }
             kind::DATA_PATH_STATE => {
                 let flags =
-                    u16::from_le_bytes([f[here + 3], f.get(here + 4).copied().unwrap_or(0)]);
+                    u16::from_le_bytes([f.get(here + 3).copied().filter(|_| len > 0).unwrap_or(0), f.get(here + 4).copied().filter(|_| len > 1).unwrap_or(0)]);
                 if flags & 0x0100 != 0
                     && let Some(cc) = f.get_mut(here + 5..(here + 8).min(value.end))
                 {
@@ -169,7 +169,11 @@ fn blank_packet(p: &mut [u8]) {
 /// the same MACs as their headers.
 pub fn addresses(f: &[u8]) -> Vec<MacAddr> {
     let mut out = Vec::new();
-    let mac = |at: usize| f.get(at..at + 6).map(|b| MacAddr(b.try_into().unwrap()));
+    let mac = |at: usize| {
+        let end = at.checked_add(6)?;
+        let bytes: [u8; 6] = f.get(at..end)?.try_into().ok()?;
+        Some(MacAddr(bytes))
+    };
     out.extend(mac(4));
     if let Some(h) = frame::parse_header(f) {
         out.extend([h.src, h.bssid]);
@@ -183,8 +187,19 @@ pub fn addresses(f: &[u8]) -> Vec<MacAddr> {
                 kind::ELECTION_PARAMS_V2 => out.extend(mac(v).into_iter().chain(mac(v + 6))),
                 kind::SYNC_TREE => out.extend((0..len / 6).filter_map(|i| mac(v + 6 * i))),
                 kind::DATA_PATH_STATE => {
-                    let flags = u16::from_le_bytes([f[v], f.get(v + 1).copied().unwrap_or(0)]);
-                    let mut at = v + 2;
+                    let Some(val) = f.get(v..v + len) else {
+                        continue;
+                    };
+                    let val_mac = |off: usize| -> Option<MacAddr> {
+                        let end = off.checked_add(6)?;
+                        let bytes: [u8; 6] = val.get(off..end)?.try_into().ok()?;
+                        Some(MacAddr(bytes))
+                    };
+                    let flags = u16::from_le_bytes([
+                        val.first().copied().unwrap_or(0),
+                        val.get(1).copied().unwrap_or(0),
+                    ]);
+                    let mut at = 2usize;
                     for (bit, size, macs) in [
                         (0x0100, 3, &[][..]),
                         (0x0200, 2, &[][..]),
@@ -193,7 +208,7 @@ pub fn addresses(f: &[u8]) -> Vec<MacAddr> {
                         (0x0004, 6, &[0][..]),
                     ] {
                         if flags & bit != 0 {
-                            out.extend(macs.iter().filter_map(|o| mac(at + o)));
+                            out.extend(macs.iter().filter_map(|o| val_mac(at + o)));
                             at += size;
                         }
                     }
@@ -255,7 +270,7 @@ impl Pseudonyms {
 
 fn eui64(m: MacAddr) -> [u8; 8] {
     let o = m.link_local().octets();
-    o[8..].try_into().unwrap()
+    [o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]]
 }
 
 fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) {
@@ -440,5 +455,14 @@ mod tests {
         assert!(all.apply(&mif(BYSTANDER)).is_some());
         ack[4] = US.0[0];
         assert_eq!(all.apply(&ack), None);
+    }
+
+    #[test]
+    fn malformed_tlv_does_not_panic() {
+        let mut frame = mif(PHONE);
+        // Append a malformed TLV: type 0x0c (DATA_PATH_STATE), len 0x0000.
+        frame.extend_from_slice(&[0x0c, 0x00, 0x00]);
+        let p = Pseudonyms::new([PHONE, US]);
+        p.apply(&mut frame);
     }
 }

@@ -745,6 +745,10 @@ async fn run_receiver(
                     println!("{}", p.display());
                 }
             }
+            ReceiverEvent::Progress { received, total, .. } => match total {
+                Some(total) => eprintln!("received {received} of {total} bytes"),
+                None => eprintln!("received {received} bytes"),
+            },
             ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
         }
     }

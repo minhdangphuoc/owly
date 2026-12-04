@@ -9,7 +9,7 @@ use owly_awdl::sync::{SLOT_US, UNICAST_GUARD_US};
 use owly_awdl::tlv::{self, HtCapabilities, Own};
 use owly_awdl::{
     Action, Channel, Config, Input, Ipv6Packet, MacAddr, Node, Presence, RadioConstraints,
-    Sequence, TU, Time,
+    Sequence, TU, Time, TxRate,
 };
 
 const US: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x01]);
@@ -544,4 +544,513 @@ fn block_ack_sessions_are_accepted_only_when_asked_to() {
             .any(|f| f.to == PHONE && f.bytes[24] == 3 && f.bytes[25] == 1);
         assert_eq!(answered, accept);
     }
+}
+
+fn multicast_slots(n: &mut Node, from: Time) -> std::collections::BTreeSet<usize> {
+    let group = MacAddr([0x33, 0x33, 0, 0, 0, 0xfb]);
+    let mut t = from;
+    let mut sent = std::collections::BTreeSet::new();
+    for i in 0..48u64 {
+        let mut p = Ipv6Packet::echo_request(US, PHONE, 1, i as u16, b"m");
+        p.dst = group;
+        n.handle(Input::Outbound { now: t, packet: p })
+            .for_each(drop);
+        let end = t.plus(SLOT_US);
+        while t < end {
+            for f in transmits(&tick(n, t)) {
+                if f.to == group {
+                    sent.insert(n.clock().slot(t));
+                }
+            }
+            t = t.plus(512);
+        }
+    }
+    sent
+}
+
+// spec: AWDL-12, AWDL-16
+#[test]
+fn a_shared_radio_sends_multicast_only_in_slots_it_announces() {
+    // The master is on 6 in slot 8 only: nobody on our channel listens in
+    // slots 0 and 10, so multicast goes in the one slot we share.
+    let mut n = node(6, Presence::Share);
+    let t = meet(&mut n, &seq(PHONE_SEQ));
+    assert_eq!(multicast_slots(&mut n, t), [8].into());
+    // The master is on 149 in slots 0 and 10: both are ours, and only they.
+    let mut n = node(149, Presence::Share);
+    let t = meet(&mut n, &seq(PHONE_SEQ));
+    let slots = multicast_slots(&mut n, t);
+    assert!(!slots.is_empty());
+    assert!(slots.iter().all(|s| [0, 10].contains(s)), "{slots:?}");
+}
+
+// spec: AWDL-12, AWDL-16
+#[test]
+fn a_shared_radio_sends_unicast_with_acks_and_only_in_slots_both_are_on_its_channel() {
+    let mut n = node(6, Presence::Share);
+    let mut t = meet(&mut n, &seq(PHONE_SEQ));
+    let mut slots = std::collections::BTreeSet::new();
+    for i in 0..4 {
+        let p = Ipv6Packet::echo_request(US, PHONE, 1, i, b"payload");
+        n.handle(Input::Outbound { now: t, packet: p })
+            .for_each(drop);
+        for _ in 0..(32 * SLOT_US / 256) {
+            t = t.plus(256);
+            let a = tick(&mut n, t);
+            let ours = transmits(&a)
+                .into_iter()
+                .find(|f| f.to == PHONE && f.bytes.ends_with(b"payload"))
+                .cloned();
+            if let Some(f) = ours {
+                assert!(!f.no_ack, "a shared radio waits for ACKs");
+                slots.insert(n.clock().slot(t));
+                break;
+            }
+        }
+        t = t.plus(SLOT_US);
+    }
+    assert_eq!(slots.into_iter().collect::<Vec<_>>(), [8]);
+}
+
+// spec: AWDL-12
+#[test]
+fn peer_info_reports_the_announced_overlap_with_the_master() {
+    // Shared on 6: one of the master's sixteen slots names 6.
+    let mut n = node(6, Presence::Share);
+    meet(&mut n, &seq(PHONE_SEQ));
+    let info = n.describe(PHONE);
+    assert_eq!(info.overlap_slots, Some(1));
+    assert_eq!(info.dominant_channel, Some(149));
+    assert!(info.sync_master);
+    // Fixed on 149 shares the master's five slots on it.
+    let mut n = node(149, Presence::Fixed);
+    meet(&mut n, &seq(PHONE_SEQ));
+    assert_eq!(n.describe(PHONE).overlap_slots, Some(5));
+    // Shared on 44, which the master never visits: NO OVERLAP shows as the
+    // sync master with no shared slot, and the channel to move to.
+    let mut n = node(44, Presence::Share);
+    meet(&mut n, &seq(PHONE_SEQ));
+    let info = n.describe(PHONE);
+    assert_eq!(info.overlap_slots, Some(0));
+    assert_eq!(info.dominant_channel, Some(149));
+    assert!(info.sync_master);
+    assert_eq!(n.no_overlap(), Some((PHONE, 149)));
+    // A peer that hasn't announced a sequence has no overlap to report.
+    let unknown = n.describe(MacAddr([9; 6]));
+    assert_eq!((unknown.overlap_slots, unknown.sync_master), (None, false));
+}
+
+// spec: AWDL-12
+#[test]
+fn a_shared_radio_returns_to_overlap_when_the_master_moves_to_its_channel() {
+    let mut n = node(44, Presence::Share);
+    meet(&mut n, &seq(PHONE_SEQ));
+    assert_eq!(n.no_overlap(), Some((PHONE, 149)));
+    let mut moved = PHONE_SEQ;
+    moved[1] = 44;
+    moved[2] = 44;
+    let t = START.plus(2_000_000);
+    feed(&mut n, t, &phone_frame(subtype::PSF, &seq(moved), 400 + 4 * 28, 64));
+    tick(&mut n, t.plus(100));
+    // The next tick's election adopts what the master now announces.
+    let t = START.plus(3_000_000);
+    feed(&mut n, t, &phone_frame(subtype::PSF, &seq(moved), 400 + 4 * 42, 64));
+    tick(&mut n, t);
+    assert_eq!(n.no_overlap(), None);
+    let mut want = [0; SLOTS];
+    want[1] = 44;
+    want[2] = 44;
+    assert_eq!(n.sequence().channels(), want);
+    assert_eq!(n.describe(PHONE).overlap_slots, Some(2));
+}
+
+/// A TCP segment from the phone to us carrying only an ACK (or SYN-ACK).
+fn tcp_ack_from_phone(sport: u16, ack: u32, syn: bool) -> Ipv6Packet {
+    let mut seg = vec![0u8; 20];
+    seg[0..2].copy_from_slice(&sport.to_be_bytes());
+    seg[2..4].copy_from_slice(&40000u16.to_be_bytes());
+    seg[8..12].copy_from_slice(&ack.to_be_bytes());
+    seg[12] = 5 << 4;
+    seg[13] = if syn { 0x12 } else { 0x10 };
+    let mut data = vec![0x60, 0, 0, 0, 0, 20, 6, 64];
+    data.extend(PHONE.link_local().octets());
+    data.extend(US.link_local().octets());
+    data.extend(seg);
+    Ipv6Packet {
+        dst: US,
+        src: PHONE,
+        data,
+    }
+}
+
+/// The phone's PSF as it would send it at `t`, so a long run keeps its
+/// master.
+fn keep_master(n: &mut Node, t: Time, sequence: &Sequence) {
+    let counter = 456 + (t.since(START.plus(1_000_000)) / (16 * TU)) as u16 * 4;
+    feed(n, t, &phone_frame(subtype::PSF, sequence, counter, 64));
+}
+
+fn adaptive_node(adaptive: bool) -> (Node, Time) {
+    let radio = RadioConstraints {
+        channel: Channel(6),
+        presence: Presence::Fixed,
+    };
+    let mut cfg = Config::new(US, "owly", radio);
+    cfg.adaptive_rate = adaptive;
+    cfg.rate = TxRate::Legacy(108);
+    let mut phone = PHONE_SEQ;
+    phone[3] = 6;
+    let mut n = Node::new(cfg, START);
+    let t = meet(&mut n, &seq(phone));
+    (n, t)
+}
+
+/// Sends one packet to the phone and returns the rate of its frame.
+fn send_one(n: &mut Node, from: Time, i: u16) -> (Time, TxRate) {
+    let p = Ipv6Packet::echo_request(US, PHONE, 2, i, b"payload");
+    let mut t = from;
+    let mut a: Vec<Action> = n
+        .handle(Input::Outbound { now: from, packet: p })
+        .collect();
+    for _ in 0..4000 {
+        if let Some(f) = transmits(&a)
+            .into_iter()
+            .find(|f| f.to == PHONE && f.bytes.ends_with(b"payload"))
+        {
+            return (t, f.rate);
+        }
+        t = t.plus(500);
+        a = tick(n, t);
+    }
+    panic!("packet {i} never sent from {from:?}");
+}
+
+#[test]
+fn a_fixed_rate_node_ignores_acks() {
+    let (mut n, mut t) = adaptive_node(false);
+    feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, 1, true)));
+    for i in 0..30u16 {
+        let (at, rate) = send_one(&mut n, t, i);
+        assert_eq!(rate, TxRate::Legacy(108));
+        t = at.plus(400_000);
+        let ack = tcp_ack_from_phone(5000, 1 + (i as u32 + 1) * 500_000, false);
+        feed(&mut n, t, &data_from_phone(&ack));
+    }
+    assert!(n.take_rate_changes().is_empty());
+}
+
+#[test]
+fn an_adaptive_node_starts_at_ofdm_24_and_climbs_while_acks_show_more_goodput() {
+    let (mut n, mut t) = adaptive_node(true);
+    let t0 = t;
+    let mut phone = PHONE_SEQ;
+    phone[3] = 6;
+    let phone = seq(phone);
+    feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, 1000, true)));
+    let mut ack = 1000u32;
+    let mut rates = Vec::new();
+    for i in 0..80u16 {
+        let (at, rate) = send_one(&mut n, t, i);
+        rates.push(rate);
+        // Each 500 ms step the phone acknowledges more at the higher rates.
+        let step = match rate {
+            TxRate::Ht { mcs, .. } => 100_000 + 100_000 * (mcs as u32 - 2),
+            _ => 100_000,
+        };
+        ack = ack.wrapping_add(step);
+        t = at.plus(1).max(t0.plus((i as u64 + 1) * 500_000));
+        feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, ack, false)));
+        keep_master(&mut n, t, &phone);
+    }
+    assert_eq!(rates[0], TxRate::Legacy(48), "starts at OFDM 24 Mbit/s");
+    assert!(
+        matches!(rates.last(), Some(TxRate::Ht { mcs, .. }) if *mcs >= 5),
+        "{:?}",
+        &rates[rates.len() - 5..]
+    );
+    let changes = n.take_rate_changes();
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|c| c.peer == PHONE));
+    assert!(n.rate_control().goodput(PHONE).is_some());
+    // Action frames and multicast stay at the basic rate.
+    let a = tick(&mut n, t.plus(300_000));
+    for f in transmits(&a).into_iter().filter(|f| f.is_action()) {
+        assert_eq!(f.rate, TxRate::BASIC);
+    }
+}
+
+#[test]
+fn trickling_acks_leave_the_rate_alone() {
+    let (mut n, mut t) = adaptive_node(true);
+    feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, 1, true)));
+    // Idle: a few small acks, long gaps.
+    for i in 0..20u16 {
+        let (at, rate) = send_one(&mut n, t, i);
+        assert_eq!(rate, TxRate::Legacy(48));
+        t = at.plus(2_000_000);
+        let ack = tcp_ack_from_phone(5000, 1 + (i as u32 + 1) * 1000, false);
+        feed(&mut n, t, &data_from_phone(&ack));
+    }
+    assert!(n.take_rate_changes().is_empty());
+}
+
+const MAC_CH44_SEQ: [u8; SLOTS] = [44, 44, 149, 0, 0, 0, 0, 0, 6, 44, 44, 0, 0, 0, 0, 0];
+
+#[test]
+fn visit_presence_sweeps_discovers_syncs_and_gates_tx_to_visited_slots() {
+    let mut n = node(36, Presence::Visit(Channel(44)));
+    // 1. Holds Fixed on the home channel for the initial 2.5s window, then sweeps to ch 44.
+    let early = tick(&mut n, START.plus(50_000));
+    assert!(!early.iter().any(|a| matches!(a, Action::Visit { .. })));
+    assert_eq!(n.sequence().channels(), [36; SLOTS]);
+    let a = tick(&mut n, START.plus(2_500_000));
+    assert!(
+        a.contains(&Action::Visit {
+            channel: Channel(44),
+            dwell_ms: 80,
+        }),
+        "expected discovery visit after home-listen window: {a:?}"
+    );
+
+    // 2. Arrive on ch 44 at t_arr = START + 2510 ms and hear Mac's MIF at start of slot 0 (aw=512, next_tu=64).
+    let t_arr = START.plus(2_510_000);
+    let a: Vec<Action> = n
+        .handle(Input::RadioChannel {
+            now: t_arr,
+            on_channel: Some(Channel(44)),
+            disabled: false,
+        })
+        .collect();
+    assert!(
+        transmits(&a).iter().any(|f| f.is_action()),
+        "arrival announces immediately on visited channel"
+    );
+    let mac_seq = seq(MAC_CH44_SEQ);
+    let a = feed(&mut n, t_arr, &phone_frame(subtype::MIF, &mac_seq, 512, 64));
+    assert!(a.iter().any(|a| matches!(a, Action::PeerUp(p) if p.mac == PHONE)));
+    assert_eq!(n.election().sync, PHONE, "immediately adopts peer as sync master");
+    let mut want_seq = [0u8; SLOTS];
+    want_seq[0] = 44;
+    want_seq[1] = 44;
+    want_seq[9] = 44;
+    want_seq[10] = 44;
+    assert_eq!(n.sequence().channels(), want_seq);
+    assert_eq!(n.describe(PHONE).overlap_slots, Some(4));
+
+    // 3. Return home after discovery dwell; outbound unicast & multicast wait while at home on ch 36.
+    let t_home = t_arr.plus(80_000);
+    n.handle(Input::RadioChannel {
+        now: t_home,
+        on_channel: None,
+        disabled: false,
+    })
+    .for_each(drop);
+
+    let group = MacAddr([0x33, 0x33, 0, 0, 0, 0xfb]);
+    let mut mcast = Ipv6Packet::echo_request(US, PHONE, 7, 1, b"mdns");
+    mcast.dst = group;
+    let ucast = Ipv6Packet::echo_request(US, PHONE, 7, 2, b"data");
+    let a_m: Vec<Action> = n
+        .handle(Input::Outbound {
+            now: t_home.plus(1_000),
+            packet: mcast,
+        })
+        .collect();
+    let a_u: Vec<Action> = n
+        .handle(Input::Outbound {
+            now: t_home.plus(2_000),
+            packet: ucast,
+        })
+        .collect();
+    assert!(
+        transmits(&a_m).iter().all(|f| !f.bytes.ends_with(b"mdns"))
+            && transmits(&a_u).iter().all(|f| !f.bytes.ends_with(b"data")),
+        "data frames must not transmit on non-overlapping home channel 36"
+    );
+
+    // 4. Advance until the phase-locked visit for slot 9 (t_arr + 9 * SLOT_US - 18_000 us).
+    let slot9_start = t_arr.plus(9 * SLOT_US);
+    let expected_req = slot9_start.minus(18_000);
+    let a = tick(&mut n, expected_req);
+    assert!(
+        a.contains(&Action::Visit {
+            channel: Channel(44),
+            dwell_ms: 144,
+        }),
+        "expected phase-locked 2-slot visit 18 ms before slot 9: {a:?}"
+    );
+
+    // 5. Radio arrives 10 ms later (8 ms before slot 9), then at slot 9 unicast flushes and at slot 10 multicast flushes!
+    n.handle(Input::RadioChannel {
+        now: expected_req.plus(10_000),
+        on_channel: Some(Channel(44)),
+        disabled: false,
+    })
+    .for_each(drop);
+    let a_s9 = tick(&mut n, slot9_start.plus(1_000));
+    assert!(
+        transmits(&a_s9)
+            .iter()
+            .any(|f| f.to == PHONE && f.bytes.ends_with(b"data")),
+        "unicast flushes once on ch 44 in slot 9"
+    );
+    let slot10_start = t_arr.plus(10 * SLOT_US);
+    let a_s10 = tick(&mut n, slot10_start.plus(1_000));
+    assert!(
+        transmits(&a_s10)
+            .iter()
+            .any(|f| f.to == group && f.bytes.ends_with(b"mdns")),
+        "multicast flushes once on ch 44 in multicast slot 10"
+    );
+
+    // 6. Kernel circuit-breaker (`disabled: true`) falls back cleanly to Fixed on home channel 36.
+    n.handle(Input::RadioChannel {
+        now: slot10_start.plus(20_000),
+        on_channel: None,
+        disabled: true,
+    })
+    .for_each(drop);
+    assert_eq!(n.sequence().channels(), [36; SLOTS]);
+    let a_after = tick(&mut n, slot10_start.plus(900_000));
+    assert!(
+        !a_after.iter().any(|a| matches!(a, Action::Visit { .. })),
+        "no further visits requested after disabled=true"
+    );
+}
+
+#[test]
+fn visit_peer_survives_transient_gap_and_expires_after_15s() {
+    let mut n = node(36, Presence::Visit(Channel(44)));
+    let t0 = START.plus(60_000);
+    n.handle(Input::RadioChannel {
+        now: t0,
+        on_channel: Some(Channel(44)),
+        disabled: false,
+    })
+    .for_each(drop);
+    let mac_seq = seq(MAC_CH44_SEQ);
+    let up = feed(&mut n, t0, &phone_frame(subtype::MIF, &mac_seq, 512, 64));
+    assert!(up.iter().any(|a| matches!(a, Action::PeerUp(p) if p.mac == PHONE)));
+
+    // 6s gap would have dropped a Fixed peer (5s), but Visit keeps it alive.
+    let a6 = tick(&mut n, t0.plus(6_000_000));
+    assert!(!a6.iter().any(|a| matches!(a, Action::PeerDown(m) if *m == PHONE)));
+
+    // Past 30s, it expires cleanly.
+    let a31 = tick(&mut n, t0.plus(31_000_000));
+    assert!(a31.iter().any(|a| matches!(a, Action::PeerDown(m) if *m == PHONE)));
+}
+
+#[test]
+fn visit_recovers_after_transient_disable_and_keeps_peer_alive() {
+    let mut n = node(36, Presence::Visit(Channel(44)));
+    let t0 = START.plus(60_000);
+    n.handle(Input::RadioChannel {
+        now: t0,
+        on_channel: Some(Channel(44)),
+        disabled: false,
+    })
+    .for_each(drop);
+    let mac_seq = seq(MAC_CH44_SEQ);
+    let up = feed(&mut n, t0, &phone_frame(subtype::MIF, &mac_seq, 512, 64));
+    assert!(up.iter().any(|a| matches!(a, Action::PeerUp(p) if p.mac == PHONE)));
+
+    // Kernel trips off-channel visits (`disabled: true`): falls back to home channel 36.
+    let t_dis = t0.plus(100_000);
+    n.handle(Input::RadioChannel {
+        now: t_dis,
+        on_channel: None,
+        disabled: true,
+    })
+    .for_each(drop);
+    assert_eq!(n.sequence().channels(), [36; SLOTS]);
+
+    // After 2s cooldown, a recovery visit probe is emitted and the peer is not dropped at 6s.
+    let a_probe = tick(&mut n, t_dis.plus(2_100_000));
+    assert!(a_probe.iter().any(|a| matches!(a, Action::Visit { .. })));
+    let a_6s = tick(&mut n, t0.plus(6_000_000));
+    assert!(!a_6s.iter().any(|a| matches!(a, Action::PeerDown(m) if *m == PHONE)));
+
+    // Once the radio confirms recovery (`disabled: false`), visiting sequence resumes.
+    n.handle(Input::RadioChannel {
+        now: t0.plus(6_100_000),
+        on_channel: None,
+        disabled: false,
+    })
+    .for_each(drop);
+    assert!(n.sequence().channels().contains(&44));
+}
+
+#[test]
+fn visit_shares_home_channel_when_master_announces_more_home_slots() {
+    let mut n = node(165, Presence::Visit(Channel(44)));
+    let t0 = START.plus(60_000);
+    let mac_seq = seq([165, 165, 149, 0, 0, 0, 0, 165, 6, 165, 44, 165, 0, 0, 0, 165]);
+    let a_feed = feed(&mut n, t0, &phone_frame(subtype::MIF, &mac_seq, 512, 64));
+    assert!(
+        !a_feed.iter().any(|a| matches!(a, Action::Visit { .. })),
+        "no off-channel visits when sharing peer's home slots"
+    );
+
+    assert_eq!(n.sequence().channels(), [165; 16]);
+    assert_eq!(n.describe(PHONE).overlap_slots, Some(6));
+
+    // While home-synced, behaves like Fixed: both multicast and unicast flush on home ch 165.
+    let group = MacAddr([0x33, 0x33, 0, 0, 0, 0xfb]);
+    let mut mcast = Ipv6Packet::echo_request(US, PHONE, 7, 1, b"mdns");
+    mcast.dst = group;
+    let ucast = Ipv6Packet::echo_request(US, PHONE, 7, 2, b"data");
+    let t_s1 = t0.plus(SLOT_US + 5_000);
+    let a_m: Vec<Action> = n
+        .handle(Input::Outbound {
+            now: t_s1,
+            packet: mcast,
+        })
+        .collect();
+    assert!(
+        !a_m.iter().any(|a| matches!(a, Action::Visit { .. }))
+            && transmits(&a_m)
+                .iter()
+                .any(|f| f.to == group && f.bytes.ends_with(b"mdns")),
+        "multicast flushes on home ch 165 like Fixed while home-synced"
+    );
+    let a_u: Vec<Action> = n
+        .handle(Input::Outbound {
+            now: t_s1.plus(1_000),
+            packet: ucast,
+        })
+        .collect();
+    assert!(
+        !a_u.iter().any(|a| matches!(a, Action::Visit { .. }))
+            && transmits(&a_u)
+                .iter()
+                .any(|f| f.to == PHONE && f.bytes.ends_with(b"data") && f.no_ack),
+        "unicast flushes on home ch 165 with no_ack in shared slot 1 without hopping"
+    );
+
+    // At ch-44 slot 10 lead time, still emits zero visits.
+    let a_s10 = tick(&mut n, t0.plus(10 * SLOT_US).minus(18_000));
+    assert!(!a_s10.iter().any(|a| matches!(a, Action::Visit { .. })));
+
+    // Once the peer expires, home_synced clears and off-channel discovery visits resume.
+    let a_exp = tick(&mut n, t0.plus(31_000_000));
+    assert!(a_exp.iter().any(|a| matches!(a, Action::PeerDown(m) if *m == PHONE)));
+    let a_disc = tick(&mut n, t0.plus(32_000_000));
+    assert!(
+        a_disc.iter().any(|a| matches!(a, Action::Visit { channel: Channel(44), .. })),
+        "discovery visits resume after home-synced peer expires: {a_disc:?}"
+    );
+}
+
+#[test]
+fn visit_stays_home_when_peer_offers_two_home_slots() {
+    let mut n = node(165, Presence::Visit(Channel(44)));
+    let t0 = START.plus(60_000);
+    let mac_seq = seq([44, 44, 149, 0, 0, 0, 165, 165, 6, 44, 44, 0, 0, 0, 0, 0]);
+    let a = feed(&mut n, t0, &phone_frame(subtype::MIF, &mac_seq, 512, 64));
+    assert!(!a.iter().any(|a| matches!(a, Action::Visit { .. })));
+    assert_eq!(n.describe(PHONE).overlap_slots, Some(2));
+    // Even after 3s past startup, still stays on home channel without hopping to ch 44.
+    let a_late = tick(&mut n, t0.plus(3_000_000));
+    assert!(!a_late.iter().any(|a| matches!(a, Action::Visit { .. })));
 }

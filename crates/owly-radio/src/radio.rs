@@ -51,6 +51,8 @@ pub struct Link {
     /// The burst a receiver repeats its mDNS announcement in, when the radio
     /// doesn't carry the records itself (MDNS-7).
     pub announce: Option<Announce>,
+    /// The backend owns firmware monitor lifetime; clients must not toggle it.
+    pub managed_monitor: bool,
     /// The valid AWDL peers.
     pub peers: watch::Receiver<Vec<PeerInfo>>,
     pub state: watch::Receiver<LinkState>,
@@ -107,6 +109,13 @@ pub struct Capabilities {
     pub status: Option<Status>,
     /// How the radio would run.
     pub mode: Option<Mode>,
+    /// MediaTek: the resolved AWDL presence (`fixed`, `shared`, `visit`,
+    /// `standalone`, or `auto`). Peer slot overlap, and so `NO OVERLAP`, is
+    /// known only while a session runs: see `PeerInfo::overlap_slots` and
+    /// `sync_master`.
+    pub presence: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub associated: Option<bool>,
     /// The channel the session would run on.
     pub channel: Option<u8>,
     /// What nl80211 says the card can do.
@@ -129,6 +138,8 @@ impl Capabilities {
             device: None,
             status: None,
             mode: None,
+            presence: None,
+            associated: None,
             channel: None,
             card: None,
             hardware: false,

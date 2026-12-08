@@ -13,8 +13,8 @@
 //! AWDL-13–15), [`tlv`] (TLV encoding and the TLVs themselves, AWDL-4–6),
 //! [`sync`] (availability windows, AWDL-7, AWDL-16), [`election`] (AWDL-7–9),
 //! [`channel`] (channel sequences, AWDL-10–12), [`peer`] (the peer table),
-//! [`ip`] (the IPv6 packets the data path carries) and [`rate`] (transmit
-//! rates).
+//! [`ip`] (the IPv6 packets the data path carries), [`rate`] (transmit
+//! rates) and [`rate_control`] (choosing them from measured throughput).
 //!
 //! The `driver` feature adds [`driver`], which runs a node on std and tokio
 //! for any radio that can inject and capture 802.11 frames. The core stays
@@ -40,6 +40,7 @@ pub mod ip;
 mod node;
 pub mod peer;
 pub mod rate;
+pub mod rate_control;
 pub mod sync;
 pub mod tlv;
 mod wire;
@@ -55,6 +56,7 @@ pub use node::{
 };
 pub use peer::PeerInfo;
 pub use rate::TxRate;
+pub use rate_control::RateControl;
 
 /// A monotonic count of microseconds from an epoch the caller picks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

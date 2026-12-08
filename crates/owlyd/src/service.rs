@@ -99,7 +99,7 @@ impl Radio {
         let caps = tokio::task::spawn_blocking(move || prober())
             .await
             .map_err(|e| ApiError::NoRadio(e.to_string()))?;
-        Ok(serde_json::to_string(&caps).expect("capabilities serialize"))
+        serde_json::to_string(&caps).map_err(|e| ApiError::NoRadio(e.to_string()))
     }
 
     async fn acquire(
@@ -161,19 +161,19 @@ impl Radio {
 
     #[zbus(property, name = "State")]
     async fn current_state(&self) -> String {
-        self.shared.lock().unwrap().state.to_string()
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).state.to_string()
     }
 
     #[zbus(property)]
     async fn lease(&self) -> u64 {
-        self.shared.lock().unwrap().lease
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).lease
     }
 
     #[zbus(property)]
     async fn link(&self) -> HashMap<String, OwnedValue> {
         self.shared
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .link
             .as_ref()
             .map(LinkInfo::to_dict)
@@ -182,21 +182,21 @@ impl Radio {
 
     #[zbus(property)]
     async fn last_end(&self) -> (u64, String) {
-        self.shared.lock().unwrap().last_end.clone()
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).last_end.clone()
     }
 
     #[zbus(property)]
     async fn peers(&self) -> Vec<HashMap<String, OwnedValue>> {
         self.shared
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .peers
             .iter()
             .map(|p| {
                 let mut d = HashMap::new();
-                d.insert("mac".to_string(), owned(Value::from(p.mac.to_string())));
+                d.insert("mac".to_string(), OwnedValue::from(zbus::zvariant::Str::from(p.mac.to_string())));
                 if let Some(rssi) = p.rssi {
-                    d.insert("rssi".to_string(), owned(Value::from(i16::from(rssi))));
+                    d.insert("rssi".to_string(), OwnedValue::from(i16::from(rssi)));
                 }
                 d
             })
@@ -235,10 +235,6 @@ impl Radio {
             .await
             .map_err(|_| ApiError::NoRadio("owlyd is shutting down.".into()))
     }
-}
-
-fn owned(v: Value<'_>) -> OwnedValue {
-    v.try_to_owned().expect("no file descriptors")
 }
 
 fn gone(_: oneshot::error::RecvError) -> ApiError {
@@ -429,10 +425,10 @@ pub async fn serve<B: Backend>(
             Event::OwnerGone => task.end("owner-gone").await,
             Event::Peers => task.peers().await,
             Event::State => {
-                let lost = match &*task.live.as_ref().unwrap().link.state.borrow() {
+                let lost = task.live.as_ref().and_then(|live| match &*live.link.state.borrow() {
                     LinkState::Lost(why) => Some(why.clone()),
                     LinkState::Up => None,
-                };
+                });
                 if let Some(why) = lost {
                     task.end(&format!("lost: {why}")).await;
                 }
@@ -468,7 +464,7 @@ impl<B: Backend> Task<B> {
                 };
                 let _ = reply.send(r);
             }
-            Cmd::Shutdown => unreachable!("handled by the loop"),
+            Cmd::Shutdown => {}
         }
     }
 
@@ -528,6 +524,7 @@ impl<B: Backend> Task<B> {
             mac: link.mac.to_string(),
             address: link.addr.to_string(),
             announce: link.announce,
+            managed_monitor: link.managed_monitor,
         };
         self.live = Some(Live {
             id,
@@ -564,7 +561,7 @@ impl<B: Backend> Task<B> {
         if let Err(e) = self.backend.down().await {
             tracing::error!("taking the radio down: {e}");
         }
-        self.shared.lock().unwrap().peers.clear();
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).peers.clear();
         let _ = self
             .iface
             .get()
@@ -572,7 +569,7 @@ impl<B: Backend> Task<B> {
             .peers_changed(self.iface.signal_emitter())
             .await;
         self.set_link(None).await;
-        self.shared.lock().unwrap().last_end = (id, reason.to_string());
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).last_end = (id, reason.to_string());
         let _ = self
             .iface
             .get()
@@ -586,7 +583,7 @@ impl<B: Backend> Task<B> {
     /// lease `about`.
     async fn set_state(&self, state: &'static str, lease: u64, about: u64, reason: &str) {
         let changed_lease = {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             s.state = state;
             let changed = s.lease != lease;
             s.lease = lease;
@@ -604,7 +601,7 @@ impl<B: Backend> Task<B> {
     /// Sets the `Link` property: the up link, for clients other than the
     /// lease's owner, such as `owly send` beside `owly radio up`.
     async fn set_link(&self, link: Option<LinkInfo>) {
-        self.shared.lock().unwrap().link = link;
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).link = link;
         let _ = self
             .iface
             .get()
@@ -616,7 +613,7 @@ impl<B: Backend> Task<B> {
     async fn peers(&mut self) {
         let Some(live) = &mut self.live else { return };
         let now = live.link.peers.borrow_and_update().clone();
-        self.shared.lock().unwrap().peers = now;
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).peers = now;
         let _ = self
             .iface
             .get()

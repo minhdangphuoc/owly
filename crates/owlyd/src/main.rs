@@ -11,16 +11,20 @@
 //! owlyd left from the recovery journal in its run directory (`/run/owly`,
 //! or `--run-dir`).
 //!
-//! It serves the injection backend ([`owly_radio::injection`]), set up as
+//! It serves the MediaTek backend ([`owly_radio::mediatek`]) when radio.toml
+//! says `backend = "mediatek"`, else the injection backend ([`owly_radio::injection`]), set up as
 //! `/etc/owly/radio.toml` says. `--fake ROOT` serves [`owly_radio::fake`]
 //! instead, with its fake `awdl0` under ROOT, trusting every caller: for
 //! testing what runs on top. `--bus` serves on a bus other than the system
 //! bus.
 
+use std::path::Path;
 use std::process::ExitCode;
 
+use owly_radio::config::{CONFIG, Config};
 use owly_radio::fake::{self, Fake};
 use owly_radio::injection::Injection;
+use owly_radio::mediatek::{self, Mediatek};
 use owly_radio::rundir::{RUN_DIR, RunDir};
 use owlyd::service::{self, Options};
 
@@ -61,17 +65,36 @@ fn main() -> ExitCode {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .expect("a tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!("starting tokio runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let served = match fake {
         Some(root) => {
             let options = Options { bus, polkit: false };
             rt.block_on(service::serve(
                 Fake::new(root),
                 fake::probe,
+                options,
+                shutdown(),
+            ))
+        }
+        None if mediatek() => {
+            let station = Config::load(Path::new(CONFIG))
+                .ok()
+                .and_then(|c| c.station)
+                .unwrap_or_else(|| mediatek::STATION.into());
+            let options = Options { bus, polkit: true };
+            rt.block_on(service::serve(
+                Mediatek::new(),
+                move || mediatek::probe(&station),
                 options,
                 shutdown(),
             ))
@@ -101,13 +124,34 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether `/etc/owly/radio.toml` selects the MediaTek backend.
+fn mediatek() -> bool {
+    Config::load(Path::new(CONFIG))
+        .and_then(|c| c.mediatek())
+        .unwrap_or_else(|e| {
+            tracing::error!("{e}");
+            false
+        })
+}
+
 /// SIGTERM or SIGINT.
 async fn shutdown() {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).expect("a SIGTERM handler");
-    let mut int = signal(SignalKind::interrupt()).expect("a SIGINT handler");
+    let mut term = signal(SignalKind::terminate()).ok();
+    let mut int = signal(SignalKind::interrupt()).ok();
     tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+        _ = async {
+            match term.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => {}
+        _ = async {
+            match int.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
 }

@@ -43,6 +43,15 @@ pub struct PeerInfo {
     pub name: String,
     pub devclass: u8,
     pub rssi: Option<i8>,
+    /// How many of its 16 announced slots name our radio's channel: the
+    /// slots we could share with it. `None` until it has announced a
+    /// sequence. Announced scheduling, not measured airtime.
+    pub overlap_slots: Option<u8>,
+    /// The channel most of its announced slots name, `None` while unknown.
+    pub dominant_channel: Option<u8>,
+    /// Whether it is the sync master we follow. Together with
+    /// `overlap_slots == Some(0)` that is the `NO OVERLAP` condition.
+    pub sync_master: bool,
 }
 
 impl Peer {
@@ -71,6 +80,9 @@ impl Peer {
             name: self.name.clone(),
             devclass: self.devclass,
             rssi: self.rssi,
+            overlap_slots: None,
+            dominant_channel: None,
+            sync_master: false,
         }
     }
 

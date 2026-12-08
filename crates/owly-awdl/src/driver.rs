@@ -12,9 +12,10 @@
 //! tokio runtime, so nothing else in the process delays its timers. It logs
 //! how late they fire.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
+use std::format;
 use std::string::{String, ToString};
 use std::time::{Duration, Instant};
 use std::vec::Vec;
@@ -22,6 +23,7 @@ use std::vec::Vec;
 use tokio::sync::watch;
 
 use crate::frame::Frame;
+use crate::rate_control::Reason as RateReason;
 use crate::{Action, Config, Input, Ipv6Packet, MacAddr, Node, PeerInfo, Time, UNICAST_QUEUE};
 
 /// Unicast the radio couldn't take is kept for its peer's next slot, as
@@ -46,6 +48,16 @@ pub struct Received {
     pub rssi: Option<i8>,
 }
 
+/// An event from the radio: an incoming frame or an off-channel visit transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AirEvent {
+    Frame(Received),
+    Channel {
+        on_channel: Option<u8>,
+        disabled: bool,
+    },
+}
+
 /// Where the node's frames go out and the peers' come in: a radio that
 /// injects and captures 802.11 frames, wrapped however it needs them
 /// (radiotap, on a Linux monitor interface).
@@ -54,11 +66,19 @@ pub trait Air {
     /// frame, since the driver races it against its timers.
     fn recv(&mut self) -> impl Future<Output = io::Result<Received>>;
 
+    /// The next radio event (frame or off-channel visit transition).
+    fn recv_event(&mut self) -> impl Future<Output = io::Result<AirEvent>> {
+        async { self.recv().await.map(AirEvent::Frame) }
+    }
+
     /// Hands a frame to the radio without waiting, at its rate and with or
     /// without an ACK as it says. Gives it back when the radio's queue is
     /// full, to be tried again; a frame the radio refuses for any other
     /// reason is the radio's to log, and dropped.
     fn send(&mut self, frame: Frame) -> Result<(), Frame>;
+
+    /// Requests a bounded off-channel visit (no-op on radios that do not hop).
+    fn visit(&mut self, _channel: u8, _dwell_ms: u16) {}
 }
 
 /// The host's end of the link: the network interface its IPv6 sockets use
@@ -140,6 +160,7 @@ where
                 multicast: VecDeque::new(),
                 full: false,
                 overlap: None,
+                rate_logged: BTreeMap::new(),
                 tx: TxStats::default(),
                 timer: Time(1),
                 lateness: Lateness::default(),
@@ -216,6 +237,8 @@ struct Driver<A, N> {
     full: bool,
     /// The no-overlap last logged.
     overlap: Option<(MacAddr, u8)>,
+    /// When a rate change was last logged for each peer.
+    rate_logged: BTreeMap<MacAddr, Time>,
     tx: TxStats,
     timer: Time,
     lateness: Lateness,
@@ -235,6 +258,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
         for a in actions {
             match a {
                 Action::Transmit { at, frame } => self.transmit(at, frame),
+                Action::Visit { channel, dwell_ms } => self.air.visit(channel.0, dwell_ms),
                 Action::ArmTimer(t) => self.timer = t,
                 Action::PeerUp(p) => {
                     tracing::info!("add peer {} ({})", p.mac, p.name);
@@ -250,6 +274,48 @@ impl<A: Air, N: Netif> Driver<A, N> {
             }
         }
         self.log_overlap();
+        self.log_rates();
+    }
+
+    /// Logs the adaptive rate's changes, at most one line a second per peer
+    /// (the rest go to debug).
+    fn log_rates(&mut self) {
+        for c in self.node.take_rate_changes() {
+            let quiet = self
+                .rate_logged
+                .get(&c.peer)
+                .is_some_and(|t| c.at.since(*t) < 1_000_000);
+            let kbs = |bps: u64| bps / 1000;
+            let line = format_args!(
+                "rate {}: {} -> {} ({:?}; last window {} kB/s, {} ewma {} kB/s)",
+                c.peer,
+                c.from,
+                c.to,
+                c.reason,
+                kbs(c.window_bps),
+                c.from,
+                kbs(c.from_ewma_bps)
+            );
+            if matches!(c.reason, RateReason::Adopt | RateReason::Revert) {
+                let table: Vec<String> = self
+                    .node
+                    .rate_control()
+                    .ewma_table(c.peer, c.at)
+                    .into_iter()
+                    .map(|(r, bps)| format!("{r} {} kB/s", bps / 1000))
+                    .collect();
+                tracing::debug!("rate {} ewma per rung: {}", c.peer, table.join(", "));
+            }
+            if quiet {
+                tracing::debug!("{line}");
+            } else {
+                self.rate_logged.insert(c.peer, c.at);
+                tracing::info!("{line}");
+            }
+        }
+        if self.rate_logged.len() > 64 {
+            self.rate_logged.clear();
+        }
     }
 
     /// Says when a shared radio's channel stops or starts overlapping the
@@ -261,8 +327,8 @@ impl<A: Air, N: Netif> Driver<A, N> {
             return;
         }
         match now {
-            Some((master, wants)) => tracing::info!(
-                "NO OVERLAP with {master} on ch {} - peer wants ch {wants}",
+            Some((master, wants)) => tracing::warn!(
+                "NO OVERLAP with {master} on ch {} - peer wants ch {wants}; it shares no slot with us and may never address us: put Wi-Fi on ch {wants} (6, 44 or 149) or use Fixed presence",
                 self.node.config().radio.channel.0
             ),
             None => tracing::info!("overlap with the master's sequence again"),
@@ -302,11 +368,16 @@ impl<A: Air, N: Netif> Driver<A, N> {
             }
             return;
         }
-        let queue = if frame.to.is_multicast() {
+        let is_mcast = frame.to.is_multicast();
+        let queue = if is_mcast {
             &mut self.multicast
         } else {
             &mut self.unicast
         };
+        if is_mcast && queue.len() >= 16 {
+            queue.pop_front();
+            self.tx.dropped += 1;
+        }
         if !queue.is_empty() {
             // In order behind those already waiting.
             queue.push_back((at, frame));
@@ -376,7 +447,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
     /// held a frame: the host's queue holds them meanwhile, and drops the newest
     /// when full rather than the node dropping its oldest.
     fn takes_outbound(&self) -> bool {
-        self.node.backlog() + self.unicast.len() < UNICAST_QUEUE
+        self.node.backlog() + self.unicast.len() < UNICAST_QUEUE && self.multicast.len() < 16
     }
 
     fn publish_peers(&self) {
@@ -384,7 +455,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
             .node
             .peers()
             .filter(|p| p.valid)
-            .map(|p| p.info())
+            .map(|p| self.node.describe(p.mac))
             .collect();
         self.peers.send_if_modified(|p| {
             let changed = *p != peers;
@@ -396,6 +467,17 @@ impl<A: Air, N: Netif> Driver<A, N> {
     }
 
     fn log_stats(&mut self) {
+        // Announced slots are diagnostic scheduling evidence, not measured airtime.
+        let ours = self.node.sequence().channels();
+        for peer in self.node.peers() {
+            let theirs = peer.sequence.map(|s| s.channels());
+            let overlap = theirs.map(|slots| slots.iter().zip(ours.iter())
+                .filter(|(a, b)| **a != 0 && a == b).count());
+            tracing::debug!(
+                "CHANNELDIAG peer={} valid={} mif={} v2={} peer_slots={:?} own_slots={:?} announced_overlap_slots={:?}/16 election={:?}",
+                peer.mac, peer.valid, peer.mif, peer.v2, theirs, ours, overlap, peer.election
+            );
+        }
         let s = self.node.stats();
         let l = &self.lateness;
         tracing::info!(
@@ -436,10 +518,18 @@ async fn run<A: Air, N: Netif>(mut d: Driver<A, N>) -> Result<(), String> {
         tokio::select! {
             biased;
             _ = d.stopped.changed() => return Ok(()),
-            r = d.air.recv() => match r {
-                Ok(rx) => {
+            r = d.air.recv_event() => match r {
+                Ok(AirEvent::Frame(rx)) => {
                     let now = d.now();
                     d.handle(Input::Frame { rx_time: now, rssi: rx.rssi, bytes: &rx.bytes });
+                }
+                Ok(AirEvent::Channel { on_channel, disabled }) => {
+                    let now = d.now();
+                    d.handle(Input::RadioChannel {
+                        now,
+                        on_channel: on_channel.map(crate::Channel),
+                        disabled,
+                    });
                 }
                 Err(e) => return Err(e.to_string()),
             },

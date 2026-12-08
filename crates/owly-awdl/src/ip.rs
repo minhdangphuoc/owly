@@ -22,7 +22,57 @@ const HEADER_LEN: usize = 40;
 const TCP: u8 = 6;
 const ICMPV6: u8 = 58;
 
+/// A TCP flow as one direction's packets name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FlowKey {
+    src: [u8; 16],
+    dst: [u8; 16],
+    sport: u16,
+    dport: u16,
+}
+
+impl FlowKey {
+    pub fn new(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16) -> FlowKey {
+        FlowKey {
+            src,
+            dst,
+            sport,
+            dport,
+        }
+    }
+}
+
+/// What a TCP segment with the ACK flag says about the other direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpAck {
+    pub flow: FlowKey,
+    /// The cumulative acknowledgment number.
+    pub ack: u32,
+    /// The segment is a SYN (or SYN-ACK): its number is the other side's
+    /// initial sequence number plus one, not an acknowledgment of data.
+    pub syn: bool,
+}
+
 impl Ipv6Packet {
+    /// The acknowledgment in a TCP segment (next header 6, no extension
+    /// headers) that has the ACK flag and no RST; `None` for anything else.
+    pub fn tcp_ack(&self) -> Option<TcpAck> {
+        let tcp = upper(&self.data, TCP)?;
+        if tcp.len() < 20 || tcp[13] & 0x14 != 0x10 {
+            return None;
+        }
+        Some(TcpAck {
+            flow: FlowKey::new(
+                self.data[8..24].try_into().ok()?,
+                self.data[24..40].try_into().ok()?,
+                u16::from_be_bytes([tcp[0], tcp[1]]),
+                u16::from_be_bytes([tcp[2], tcp[3]]),
+            ),
+            ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+            syn: tcp[13] & 0x02 != 0,
+        })
+    }
+
     /// The packet in an Ethernet frame, if it carries IPv6 (NET-3).
     pub fn from_ethernet(frame: &[u8]) -> Option<Ipv6Packet> {
         if frame.len() < 14 + HEADER_LEN || frame[12..14] != ETHERTYPE_IPV6 {
@@ -192,6 +242,30 @@ mod tests {
         assert!(!tcp(0x12, &[]).is_bare_syn_to(US), "SYN-ACK");
         assert!(!tcp(0x02, b"x").is_bare_syn_to(US), "with data");
         assert!(!tcp(0x10, &[]).is_bare_syn_to(US), "ACK");
+    }
+
+    #[test]
+    fn tcp_acks_are_read_and_others_ignored() {
+        let mut p = tcp(0x10, b"data");
+        p.data[40 + 8..40 + 12].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        p.data[40..42].copy_from_slice(&5000u16.to_be_bytes());
+        p.data[42..44].copy_from_slice(&8770u16.to_be_bytes());
+        let a = p.tcp_ack().unwrap();
+        assert_eq!(a.ack, 0xdead_beef);
+        assert!(!a.syn);
+        let src: [u8; 16] = PHONE.link_local().octets();
+        let dst: [u8; 16] = US.link_local().octets();
+        assert_eq!(a.flow, FlowKey::new(src, dst, 5000, 8770));
+        assert!(tcp(0x12, &[]).tcp_ack().unwrap().syn, "SYN-ACK");
+        assert_eq!(tcp(0x02, &[]).tcp_ack(), None, "bare SYN");
+        assert_eq!(tcp(0x00, &[]).tcp_ack(), None, "no ACK flag");
+        assert_eq!(tcp(0x14, &[]).tcp_ack(), None, "RST-ACK");
+        let mut short = tcp(0x10, &[]);
+        short.data.truncate(50);
+        assert_eq!(short.tcp_ack(), None);
+        let mut udp = tcp(0x10, &[]);
+        udp.data[6] = 17;
+        assert_eq!(udp.tcp_ack(), None);
     }
 
     #[test]

@@ -32,12 +32,70 @@ const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// A write the receiver doesn't take in this long fails the transfer, so a
 /// receiver that stops reading can't hold the sender forever (SEC-10).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What a `/Discover` came to, for the log: which of the ways it can fail
+/// it was, since each points at a different part of the path. The receiver's
+/// name is its own, so it's escaped (SEC-4).
+fn describe_probe(result: &io::Result<Option<Receiver>>) -> String {
+    match result {
+        Ok(Some(receiver)) => format!(
+            "listed as {:?}",
+            receiver.computer_name.chars().take(64).collect::<String>()
+        ),
+        Ok(None) => "answered, but doesn't list us (DISC-1)".into(),
+        Err(e) => {
+            let hint = match e.kind() {
+                io::ErrorKind::ConnectionRefused => {
+                    "nothing is listening: an Apple receiver refuses until its BLE wake"
+                }
+                io::ErrorKind::TimedOut => {
+                    "no answer in time: the SYN or its reply was lost on the air, or the peer stalled"
+                }
+                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof => {
+                    "the peer closed the connection: it may not accept our TLS, or left the link"
+                }
+                _ => "see the error",
+            };
+            format!("failed: {e} ({hint})")
+        }
+    }
+}
+
+/// Runs `attempt` (numbered from 1) until it succeeds or `window` has passed
+/// since the first, waiting `pause` between tries. The last error if none
+/// does. At least one attempt is made.
+async fn retry_for<T, F, Fut>(window: Duration, pause: Duration, mut attempt: F) -> io::Result<T>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    let started = Instant::now();
+    let mut n = 1;
+    loop {
+        match attempt(n).await {
+            Ok(value) => return Ok(value),
+            Err(e) if started.elapsed() + pause >= window => return Err(e),
+            Err(_) => {
+                n += 1;
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+}
 
 /// What to send.
 #[derive(Debug, Clone)]
 pub enum Payload {
     Files(Vec<PathBuf>),
+    OpenFiles(Vec<OpenFile>),
     Urls(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenFile {
+    pub name: String,
+    pub file: std::sync::Arc<File>,
 }
 
 /// Upload progress, in bytes of the compressed body.
@@ -92,6 +150,18 @@ impl Sender {
     /// `/Discover` on a connection of its own (DISCOVERING in §8.1).
     /// `None` if the receiver doesn't want to be listed (DISC-1).
     pub async fn discover(&self, addr: SocketAddrV6) -> io::Result<Option<Receiver>> {
+        let started = Instant::now();
+        let result = self.discover_once(addr).await;
+        tracing::debug!(
+            %addr,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "/Discover: {}",
+            describe_probe(&result)
+        );
+        result
+    }
+
+    async fn discover_once(&self, addr: SocketAddrV6) -> io::Result<Option<Receiver>> {
         let mut tls = self.connect(addr).await?;
         let response = timeout(DISCOVER_TIMEOUT, async {
             tls.write_all(&sender::discover_request()).await?;
@@ -100,8 +170,30 @@ impl Sender {
         })
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        let _ = tls.shutdown().await;
+        let _ = timeout(CLOSE_TIMEOUT, tls.shutdown()).await;
         Ok(sender::parse_discover_response(&response))
+    }
+
+    /// `/Discover` again and again for up to `window`, `pause` apart, until
+    /// the receiver answers. For a receiver found without its mDNS (DISC-5):
+    /// an iPhone or iPad refuses connections until the BLE advertisement has
+    /// woken it, which can take many seconds, so the first refusal or
+    /// timeout says nothing. A definite answer, listed or not, ends it at
+    /// once; the error is the last attempt's.
+    pub async fn discover_retrying(
+        &self,
+        addr: SocketAddrV6,
+        window: Duration,
+        pause: Duration,
+    ) -> io::Result<Option<Receiver>> {
+        retry_for(window, pause, |attempt| async move {
+            let result = self.discover(addr).await;
+            if let Err(e) = &result {
+                tracing::debug!(%addr, attempt, "/Discover failed, retrying: {e}");
+            }
+            result
+        })
+        .await
     }
 
     /// Asks the receiver at `addr` to take `payload`, and uploads it if it
@@ -114,6 +206,8 @@ impl Sender {
         receiver_flags: u32,
         events: Option<mpsc::UnboundedSender<Event>>,
     ) -> io::Result<Outcome> {
+        let started = Instant::now();
+        tracing::info!(phase = "prepare", "AirDrop sender");
         let compressor = compressor(receiver_flags);
         let (offer, archive) = match payload {
             Payload::Urls(urls) => (Offer::Urls(urls.clone()), None),
@@ -125,8 +219,21 @@ impl Sender {
                         .map_err(io::Error::other)??;
                 (offer, Some((file, len)))
             }
+            Payload::OpenFiles(files) => {
+                let files = files.clone();
+                let (offer, file, len) = tokio::task::spawn_blocking(move || {
+                    let paths = files.iter().map(|item| {
+                        use std::os::fd::AsRawFd;
+                        (item.name.clone(), PathBuf::from(format!("/proc/self/fd/{}", item.file.as_raw_fd())))
+                    }).collect::<Vec<_>>();
+                    prepare_items(&paths, compressor)
+                }).await.map_err(io::Error::other)??;
+                (offer, Some((file, len)))
+            }
         };
         let transfer_id = uuid_v4()?;
+        tracing::info!(%transfer_id, phase = "ask", prepare_ms = started.elapsed().as_millis() as u64,
+            archive_bytes = archive.as_ref().map(|(_, len)| *len), "AirDrop sender");
         let body = archive.as_ref().map(|(_, len)| (compressor, *len));
         let mut transfer = Transfer::new(&self.config, &transfer_id, &offer, body);
         let mut archive = archive.map(|(file, _)| tokio::fs::File::from_std(file));
@@ -152,19 +259,21 @@ impl Sender {
                         }
                     }
                     Action::SendUpload(head) => {
-                        let file = archive.as_mut().expect("a file share has an archive");
-                        match upload(&mut tls, &head, file, events.as_ref()).await {
-                            Ok(()) => transfer.upload_sent(),
-                            Err(e) => {
-                                // The receiver may have refused and closed;
-                                // its response, if any, says why.
-                                tracing::debug!("upload write failed: {e}");
-                                transfer.upload_sent();
-                            }
+                        let Some(file) = archive.as_mut() else {
+                            return Err(io::Error::other("missing archive"));
+                        };
+                        if let Err(e) = upload(&mut tls, &head, file, events.as_ref()).await {
+                            tracing::warn!(%transfer_id, phase = "upload-failed", error = %e, "AirDrop sender");
+                            // Drop the connection rather than pretending the body completed.
+                            return Err(e);
                         }
+                        transfer.upload_sent();
+                        tracing::info!(%transfer_id, phase = "await-response", elapsed_ms = started.elapsed().as_millis() as u64, "AirDrop sender");
                     }
                     Action::Done(outcome) => {
-                        let _ = tls.shutdown().await;
+                        tracing::info!(%transfer_id, phase = "finished", elapsed_ms = started.elapsed().as_millis() as u64,
+                            result = ?outcome, "AirDrop sender");
+                        let _ = timeout(CLOSE_TIMEOUT, tls.shutdown()).await;
                         return Ok(outcome);
                     }
                 }
@@ -219,7 +328,8 @@ async fn upload<S: AsyncWriteExt + Unpin>(
         if n == 0 {
             break;
         }
-        write(stream, &buf[..n]).await?;
+        write(stream, &buf[..n]).await.map_err(|e| io::Error::new(e.kind(),
+            format!("upload stopped after {sent} of {total} bytes: {e}")))?;
         sent += n as u64;
         if let Some(events) = events {
             let _ = events.send(Event::Progress(Progress { sent, total }));
@@ -284,6 +394,10 @@ pub fn prepare(paths: &[PathBuf], compressor: Compressor) -> io::Result<(Offer, 
         }
         items.push((name.to_string(), path.clone()));
     }
+    prepare_items(&items, compressor)
+}
+
+fn prepare_items(items: &[(String, PathBuf)], compressor: Compressor) -> io::Result<(Offer, File, u64)> {
     if items.is_empty() {
         return Err(invalid("nothing to send".into()));
     }
@@ -300,7 +414,7 @@ pub fn prepare(paths: &[PathBuf], compressor: Compressor) -> io::Result<(Offer, 
         None,
     )?;
     let mut files = Vec::new();
-    for (name, path) in &items {
+    for (name, path) in items {
         let meta = std::fs::metadata(path)?;
         let size = if meta.is_dir() {
             writer.tree(path, &format!("./{name}"))?
@@ -421,7 +535,7 @@ impl<W: Write> ArchiveWriter<W> {
         self.entry(&dir_entry(name, mtime(&std::fs::metadata(path)?)), None)?;
         let mut children: Vec<_> = std::fs::read_dir(path)?.collect::<Result<_, _>>()?;
         children.sort_by_key(|c| c.file_name());
-        let mut total = 0;
+        let mut total: u64 = 0;
         for child in children {
             let Some(child_name) = child.file_name().to_str().map(String::from) else {
                 continue;
@@ -432,10 +546,10 @@ impl<W: Write> ArchiveWriter<W> {
             let meta = std::fs::symlink_metadata(child.path())?;
             let child_path = format!("{name}/{child_name}");
             if meta.is_dir() {
-                total += self.tree(&child.path(), &child_path)?;
+                total = total.saturating_add(self.tree(&child.path(), &child_path)?);
             } else if meta.is_file() {
                 self.file(&child.path(), &child_path, &meta)?;
-                total += meta.len();
+                total = total.saturating_add(meta.len());
             }
         }
         Ok(total)
@@ -464,6 +578,24 @@ mod tests {
         assert_eq!(started.elapsed(), WRITE_TIMEOUT);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn partial_upload_reports_failure_without_final_progress() {
+        let mut body = tempfile::tempfile().unwrap();
+        body.write_all(&vec![0; 128 << 10]).unwrap();
+        body.rewind().unwrap();
+        let mut body = tokio::fs::File::from_std(body);
+        // One chunk fits; the next cannot be written because nobody reads.
+        let (mut stream, _peer) = tokio::io::duplex((64 << 10) + 4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let error = upload(&mut stream, b"head", &mut body, Some(&tx)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("65536 of 131072 bytes"));
+        let Event::Progress(progress) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(progress.sent, 65536);
+        assert_eq!(progress.total, 131072);
+        assert!(rx.try_recv().is_err());
+    }
+
     // spec: UP-1b, MDNS-5
     #[test]
     fn gzip_only_for_a_receiver_whose_flags_leave_out_dvzip() {
@@ -473,5 +605,82 @@ mod tests {
         // No TXT yet, or flags no valid receiver sends.
         assert_eq!(compressor(0), Compressor::DvZip);
         assert_eq!(compressor(0x001), Compressor::DvZip);
+    }
+
+    // spec: DISC-5
+    #[tokio::test(start_paused = true)]
+    async fn discover_retries_until_the_receiver_is_awake() {
+        let started = Instant::now();
+        let mut tries = Vec::new();
+        let result = retry_for(Duration::from_secs(15), Duration::from_secs(2), |n| {
+            tries.push(n);
+            async move {
+                // Refused for the first four attempts, as an iPhone is until
+                // the BLE advertisement has woken it.
+                if n < 5 {
+                    Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                } else {
+                    Ok(n)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), 5);
+        assert_eq!(tries, [1, 2, 3, 4, 5]);
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+    }
+
+    // spec: DISC-5
+    #[tokio::test(start_paused = true)]
+    async fn discover_gives_up_with_the_last_error_when_the_window_ends() {
+        let started = Instant::now();
+        let mut count = 0;
+        let result: io::Result<()> =
+            retry_for(Duration::from_secs(15), Duration::from_secs(2), |n| {
+                count = n;
+                async move {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        format!("refusal {n}"),
+                    ))
+                }
+            })
+            .await;
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(e.to_string(), format!("refusal {count}"));
+        // No attempt starts past the window, and none is cut short.
+        assert!(started.elapsed() <= Duration::from_secs(15));
+        assert!(count >= 7, "{count}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discover_tries_once_when_the_window_is_empty() {
+        let mut count = 0;
+        let result: io::Result<()> = retry_for(Duration::ZERO, Duration::from_secs(2), |n| {
+            count = n;
+            async { Err(io::Error::from(io::ErrorKind::TimedOut)) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn probe_log_says_which_way_it_failed() {
+        let failed = |kind| describe_probe(&Err(io::Error::from(kind)));
+        assert!(failed(io::ErrorKind::ConnectionRefused).contains("BLE wake"));
+        assert!(failed(io::ErrorKind::TimedOut).contains("lost on the air"));
+        assert!(failed(io::ErrorKind::ConnectionReset).contains("TLS"));
+        assert!(describe_probe(&Ok(None)).contains("DISC-1"));
+        let receiver = Receiver {
+            computer_name: "Jane\n\u{1b}[0m".repeat(40),
+            model_name: None,
+            record: None,
+        };
+        let line = describe_probe(&Ok(Some(receiver)));
+        assert!(line.starts_with("listed as \""));
+        assert!(!line.contains('\n') && !line.contains('\u{1b}'));
+        assert!(line.len() < 400);
     }
 }

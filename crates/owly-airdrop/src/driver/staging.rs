@@ -17,6 +17,12 @@ use crate::proto::archive::extract::{RelPath, collision_name};
 pub struct Staging {
     dir: tempfile::TempDir,
     dest: PathBuf,
+    #[cfg(target_os = "linux")]
+    dest_fd: std::fs::File,
+    #[cfg(target_os = "linux")]
+    _stage_fd: std::fs::File,
+    #[cfg(target_os = "linux")]
+    stage_path: PathBuf,
     file: Option<fs::File>,
     /// Top-level names, in the order they arrived.
     top: Vec<String>,
@@ -27,19 +33,61 @@ impl Staging {
     pub async fn new(dest: &Path) -> io::Result<Self> {
         fs::create_dir_all(dest).await?;
         let dest = dest.to_path_buf();
+        #[cfg(target_os = "linux")]
+        let dest_fd = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true)
+                .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+                .open(&dest)?
+        };
+        #[cfg(target_os = "linux")]
+        let temp_parent = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", dest_fd.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp_parent = dest.clone();
         let dir = tokio::task::spawn_blocking({
-            let dest = dest.clone();
+            let dest = temp_parent;
             move || {
-                tempfile::Builder::new()
-                    .prefix(".owly-staging-")
-                    .tempdir_in(dest)
+                let mut builder = tempfile::Builder::new();
+                builder.prefix(".owly-staging-");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    builder.permissions(std::fs::Permissions::from_mode(0o700));
+                }
+                builder.tempdir_in(dest)
             }
         })
         .await
         .map_err(io::Error::other)??;
+        #[cfg(target_os = "linux")]
+        let stage_fd = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = std::fs::OpenOptions::new().read(true)
+                .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+                .open(dir.path())?;
+            let meta = file.metadata()?;
+            if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "staging directory was replaced"));
+            }
+            file
+        };
+        #[cfg(target_os = "linux")]
+        let stage_path = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", stage_fd.as_raw_fd()))
+        };
         Ok(Staging {
             dir,
             dest,
+            #[cfg(target_os = "linux")]
+            dest_fd,
+            #[cfg(target_os = "linux")]
+            _stage_fd: stage_fd,
+            #[cfg(target_os = "linux")]
+            stage_path,
             file: None,
             top: Vec::new(),
         })
@@ -54,6 +102,9 @@ impl Staging {
         if !self.top.contains(first) {
             self.top.push(first.clone());
         }
+        #[cfg(target_os = "linux")]
+        let mut out = self.stage_path.clone();
+        #[cfg(not(target_os = "linux"))]
         let mut out = self.dir.path().to_path_buf();
         out.extend(path.components());
         out
@@ -95,13 +146,24 @@ impl Staging {
     /// returns where each top-level item ended up. Staging is removed.
     pub async fn finish(mut self) -> io::Result<Vec<PathBuf>> {
         self.end_file().await?;
+        #[cfg(target_os = "linux")]
+        let staging = self.stage_path.clone();
+        #[cfg(not(target_os = "linux"))]
         let staging = self.dir.path().to_path_buf();
+        #[cfg(target_os = "linux")]
+        let dest = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", self.dest_fd.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
         let dest = self.dest.clone();
+        let reported_dest = self.dest.clone();
         let top = std::mem::take(&mut self.top);
         tokio::task::spawn_blocking(move || {
             let mut moved = Vec::new();
             for name in top {
-                moved.push(move_unique(&staging.join(&name), &dest, &name)?);
+                let path = move_unique(&staging.join(&name), &dest, &name)?;
+                moved.push(reported_dest.join(path.file_name().ok_or_else(|| io::Error::other("invalid saved path"))?));
             }
             Ok(moved)
         })
@@ -130,10 +192,18 @@ fn move_unique(from: &Path, dest: &Path, name: &str) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
     renameat2(AT_FDCWD, from, AT_FDCWD, to, RenameFlags::RENAME_NOREPLACE).map_err(io::Error::from)
+}
+
+/// Where nix has no `renameat2` (musl), a hard link, which fails when `to`
+/// exists, then the unlink of `from`.
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
 /// Without an atomic no-replace rename, check first. The race is with the
@@ -161,7 +231,7 @@ mod tests {
         std::fs::write(dest.path().join("a.txt"), b"mine").unwrap();
         let mut s = Staging::new(dest.path()).await.unwrap();
         let staging = s.path().to_path_buf();
-        assert!(staging.starts_with(dest.path()));
+        assert!(std::fs::canonicalize(&staging).unwrap().starts_with(dest.path()));
         s.create_file(&path("a.txt")).await.unwrap();
         s.write(b"theirs").await.unwrap();
         s.create_dir(&path("d")).await.unwrap();
@@ -200,5 +270,25 @@ mod tests {
             s.create_file(&path("x")).await.unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn staging_name_swap_does_not_redirect_writes() {
+        use std::os::unix::fs::symlink;
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut s = Staging::new(dest.path()).await.unwrap();
+        let original = s.path().to_path_buf();
+        let moved = dest.path().join("moved-stage");
+        std::fs::rename(&original, &moved).unwrap();
+        symlink(outside.path(), &original).unwrap();
+        s.create_file(&path("x")).await.unwrap();
+        s.write(b"safe").await.unwrap();
+        s.end_file().await.unwrap();
+        assert!(!outside.path().join("x").exists());
+        assert_eq!(std::fs::read(moved.join("x")).unwrap(), b"safe");
+        let result = s.finish().await.unwrap();
+        assert_eq!(std::fs::read(&result[0]).unwrap(), b"safe");
     }
 }

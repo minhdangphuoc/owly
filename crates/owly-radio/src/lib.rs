@@ -13,6 +13,7 @@ pub mod config;
 pub mod fake;
 pub mod injection;
 pub mod journal;
+pub mod mediatek;
 pub mod native;
 pub mod netlink;
 pub mod nl80211;

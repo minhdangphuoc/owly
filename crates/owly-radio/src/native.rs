@@ -59,6 +59,29 @@ impl Native {
         cfg.max_frame = monitor_mtu.saturating_sub(RADIOTAP_MAX).max(1500);
 
         let air = packet_socket(monitor_index, false)?;
+        Native::start_with(
+            move || {
+                Ok(Monitor {
+                    fd: register(air)?,
+                    buf: vec![0; 16 * 1024],
+                })
+            },
+            tap,
+            cfg,
+            peers,
+            rtnl,
+        )
+    }
+
+    /// Makes `tap` and starts a node with `cfg` on the `Air` that `open_air`
+    /// makes on the node's thread, publishing its valid peers on `peers`.
+    pub(crate) fn start_with<A: Air + 'static>(
+        open_air: impl FnOnce() -> io::Result<A> + Send + 'static,
+        tap: &str,
+        cfg: Config,
+        peers: watch::Sender<Vec<PeerInfo>>,
+        mut rtnl: Rtnl,
+    ) -> io::Result<Native> {
         let tap_fd = open_tap(tap)?;
         let index = if_index(tap)?;
         // No address of the kernel's own beside ours.
@@ -74,10 +97,7 @@ impl Native {
         let running = driver::spawn(
             cfg,
             move || {
-                let monitor = Monitor {
-                    fd: register(air)?,
-                    buf: vec![0; 16 * 1024],
-                };
+                let air = open_air()?;
                 let tap = Tap {
                     fd: register(tap_fd)?,
                     name,
@@ -85,7 +105,7 @@ impl Native {
                     rtnl,
                     buf: vec![0; 16 * 1024],
                 };
-                Ok((monitor, tap))
+                Ok((air, tap))
             },
             peers,
         )?;
@@ -201,14 +221,14 @@ impl Netif for Tap {
 }
 
 /// Registers a descriptor with the current runtime.
-fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+pub(crate) fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
     #[allow(unsafe_code)]
     // SAFETY: an OwnedFd is open and stays the same descriptor until the
     // AsyncFd, which owns it, is dropped.
     unsafe { AsyncFd::register(fd) }.map_err(|e| io::Error::other(e.to_string()))
 }
 
-fn if_index(name: &str) -> io::Result<u32> {
+pub(crate) fn if_index(name: &str) -> io::Result<u32> {
     nix::net::if_::if_nametoindex(name).map_err(|e| io::Error::other(format!("{name}: {e}")))
 }
 
@@ -309,14 +329,16 @@ fn open_tap(name: &str) -> io::Result<OwnedFd> {
             "{name}: too long for an interface"
         )));
     }
+    #[repr(C, align(8))]
+    struct IfReq([u8; 40]);
     // struct ifreq: the name, then the flags.
-    let mut ifreq = [0u8; 40];
-    ifreq[..bytes.len()].copy_from_slice(bytes);
-    ifreq[16..18].copy_from_slice(&(IFF_TAP | IFF_NO_PI).to_ne_bytes());
+    let mut ifreq = IfReq([0u8; 40]);
+    ifreq.0[..bytes.len()].copy_from_slice(bytes);
+    ifreq.0[16..18].copy_from_slice(&(IFF_TAP | IFF_NO_PI).to_ne_bytes());
     #[allow(unsafe_code)]
     // SAFETY: TUNSETIFF reads and writes a struct ifreq, which `ifreq` is
-    // big enough for and outlives the call.
-    let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, ifreq.as_mut_ptr()) };
+    // big enough and 8-byte aligned for and outlives the call.
+    let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, ifreq.0.as_mut_ptr()) };
     if r < 0 {
         return Err(io::Error::last_os_error());
     }

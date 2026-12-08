@@ -422,12 +422,6 @@ impl RateControl {
         Some(st.slots[st.cur].ewma).filter(|&g| g > 0)
     }
 
-    /// Goodput of the last window that carried a transfer, bytes per second.
-    pub fn last_window(&self, peer: MacAddr) -> Option<u64> {
-        let st = self.peers.get(&peer)?;
-        Some(st.last_bps).filter(|&g| g > 0)
-    }
-
     /// Each rung's EWMA at `now`, in bytes per second (0 when unknown).
     pub fn ewma_table(&self, peer: MacAddr, now: Time) -> Vec<(TxRate, u64)> {
         self.peers.get(&peer).map_or_else(Vec::new, |st| {
@@ -496,15 +490,6 @@ impl AckTracker {
             seen: now,
         });
         0
-    }
-
-    /// Flows tracked.
-    pub fn len(&self) -> usize {
-        self.flows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.flows.is_empty()
     }
 }
 
@@ -900,14 +885,14 @@ mod tests {
         for i in 0..MAX_FLOWS as u16 {
             t.observe(Time(S + i as u64), &ack(i, 1000, false));
         }
-        assert_eq!(t.len(), MAX_FLOWS);
+        assert_eq!(t.flows.len(), MAX_FLOWS);
         // Flow 0 is the idlest; flow 1 is refreshed, so it survives.
         t.observe(Time(10 * S), &ack(1, 1100, false));
         for i in 0..200u16 {
             t.observe(Time(11 * S + i as u64), &ack(1000 + i, 1000, false));
-            assert!(t.len() <= MAX_FLOWS);
+            assert!(t.flows.len() <= MAX_FLOWS);
         }
-        assert_eq!(t.len(), MAX_FLOWS);
+        assert_eq!(t.flows.len(), MAX_FLOWS);
         // The refreshed flow was newer than the 64 originals' stamps but
         // older than the new ones, so it went too: its next ACK baselines.
         let mut u = AckTracker::new();

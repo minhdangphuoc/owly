@@ -29,28 +29,15 @@ pub struct Mdns {
 /// A registered service, withdrawn when dropped.
 pub struct Registration {
     _stop: oneshot::Sender<()>,
-    control: mpsc::UnboundedSender<Control>,
-}
-
-/// What a running responder can be told.
-enum Control {
-    AnnounceNow,
-    SetBurst(Option<Burst>),
+    control: mpsc::UnboundedSender<Option<Burst>>,
 }
 
 impl Registration {
-    /// Starts the announcement schedule over, so the next copy goes out now
-    /// and a whole burst follows: for a peer that has just appeared and
-    /// would otherwise wait out the pause. Does nothing once withdrawn.
-    pub fn announce_now(&self) {
-        let _ = self.control.send(Control::AnnounceNow);
-    }
-
     /// Changes the burst of the running registration, and restarts it. The
     /// service stays published: no goodbye goes out, so a peer keeps its
     /// listing across the change (MDNS-7).
     pub fn set_burst(&self, burst: Option<Burst>) {
-        let _ = self.control.send(Control::SetBurst(burst));
+        let _ = self.control.send(burst);
     }
 }
 
@@ -138,7 +125,7 @@ impl Mdns {
         socket: UdpSocket,
         service: Service,
         mut stopped: oneshot::Receiver<()>,
-        mut commands: mpsc::UnboundedReceiver<Control>,
+        mut commands: mpsc::UnboundedReceiver<Option<Burst>>,
     ) {
         let group = self.group();
         let announcement = service.announcement();
@@ -162,8 +149,7 @@ impl Mdns {
             tokio::select! {
                 _ = &mut stopped => break,
                 command = commands.recv() => match command {
-                    Some(Control::AnnounceNow) => announcer.restart(Instant::now()),
-                    Some(Control::SetBurst(burst)) => {
+                    Some(burst) => {
                         tracing::debug!(?burst, "mDNS: announce burst changed");
                         announcer.set_burst(burst, Instant::now());
                     }

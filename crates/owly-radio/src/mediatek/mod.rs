@@ -294,11 +294,6 @@ fn batch_rate_code(rate: owly_awdl::TxRate) -> u8 {
 
 /// A TX_BATCH request holding one frame. Action frames and multicast keep the
 /// driver default rate, as before; only unicast data is rated.
-#[cfg(test)]
-fn batch_request(ifindex: u32, frame: &Frame) -> Attrs {
-    batch_request_for(ifindex, frame, false)
-}
-
 fn batch_request_for(ifindex: u32, frame: &Frame, standalone: bool) -> Attrs {
     let rate = if frame.is_action() || frame.to.is_multicast() {
         0
@@ -735,11 +730,6 @@ pub fn airdrop_channel(channel: u8) -> bool {
     matches!(channel, 6 | 44 | 149)
 }
 
-#[cfg(test)]
-fn fixed_radio(freq: u32) -> Result<RadioConstraints, Error> {
-    radio_for(freq, MediatekPresence::Fixed)
-}
-
 fn radio_for(freq: u32, presence: MediatekPresence) -> Result<RadioConstraints, Error> {
     let channel = Channel::from_freq_mhz(freq)
         .filter(|c| supported_fixed_channel(c.0))
@@ -1161,12 +1151,12 @@ mod tests {
     fn fixed_mode_selects_associated_channel_and_rejects_invalid_bands() {
         for channel in [1, 6, 11, 36, 44, 64, 100, 144, 149, 165, 177] {
             let expected = Channel(channel);
-            let radio = fixed_radio(expected.freq_mhz().unwrap()).unwrap();
+            let radio = radio_for(expected.freq_mhz().unwrap(), MediatekPresence::Fixed).unwrap();
             assert_eq!(radio.channel, expected);
             assert_eq!(radio.presence, Presence::Fixed);
         }
         for freq in [0, 2484, 2436, 5160, 5210, 5955, 6115] {
-            assert!(fixed_radio(freq).is_err());
+            assert!(radio_for(freq, MediatekPresence::Fixed).is_err());
         }
         assert_eq!(Mode::Fixed.to_string(), "fixed");
     }
@@ -1224,9 +1214,9 @@ mod tests {
         use crate::radio::MacAddr;
         let peer: MacAddr = "02:11:22:33:44:55".parse().unwrap();
         let data = |to, bytes: Vec<u8>| Frame { bytes, to, rate: owly_awdl::TxRate::parse("24").unwrap(), no_ack: true };
-        let unicast = batch_request(7, &data(peer, vec![0x08; 40]));
-        let multicast = batch_request(7, &data(MacAddr::BROADCAST, vec![0x08; 40]));
-        let action = batch_request(7, &data(peer, vec![0xd0; 40]));
+        let unicast = batch_request_for(7, &data(peer, vec![0x08; 40]), false);
+        let multicast = batch_request_for(7, &data(MacAddr::BROADCAST, vec![0x08; 40]), false);
+        let action = batch_request_for(7, &data(peer, vec![0xd0; 40]), false);
         let body = |a: &Attrs| crate::netlink::attrs(&a.0).nth(3).unwrap().1.to_vec();
         let u = body(&unicast);
         assert_eq!(&u[..5], &[AWDL_OP_TX_BATCH, 1, 0x05, 40, 0]); // op, no-ack, 24 Mbit/s, len
